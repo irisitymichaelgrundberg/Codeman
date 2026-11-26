@@ -254,6 +254,71 @@ describe('ClaudeResponseParser on a rewound conversation', () => {
     ).toEqual(['first prompt', 'first answer', 'second prompt', 'second answer']);
   });
 
+  it('draws a typed /compact above its divider, and keeps the divider when the user rewinds past it', () => {
+    // Claude Code 2.1.340's rows for `/compact`: the boundary starts a new chain, then the summary,
+    // the caveat and the command, which follows the caveat.
+    const boundary = JSON.stringify({
+      type: 'system',
+      subtype: 'compact_boundary',
+      content: 'Conversation compacted',
+      compactMetadata: { trigger: 'manual' },
+    });
+    const lines = [
+      row(user('first prompt'), 'u1', null),
+      row(assistant('first answer'), 'a1', 'u1'),
+      row(boundary, 'b1', null),
+      row(user('summary', { isCompactSummary: true }), 's1', 'b1'),
+      row(
+        user('<local-command-caveat>The command below was run directly.</local-command-caveat>', { isMeta: true }),
+        'c1',
+        's1'
+      ),
+      row(user('<command-name>/compact</command-name>'), 'k1', 'c1'),
+      row(user('<local-command-stdout>Compacted</local-command-stdout>'), 'o1', 'k1'),
+      row(user('second prompt'), 'u2', 'o1'),
+      row(assistant('second answer', '2026-11-27T10:05:00Z'), 'a2', 'u2'),
+    ];
+    const drawn = (result: ReturnType<typeof parseClaudeResponseTranscript>) =>
+      result.messages.map((m) => [m.turn, m.text]);
+    expect(drawn(parseClaudeResponseTranscript(lines.join('\n')))).toEqual([
+      [1, 'first prompt'],
+      [1, 'first answer'],
+      [2, '/compact'],
+      [2, 'Conversation compacted'],
+      [3, 'second prompt'],
+      [3, 'second answer'],
+    ]);
+
+    // A rewind to the command: the compaction is still in the chain, the command is not.
+    const rewound = [...lines, row(user('instead'), 'u3', 'c1')];
+    expect(drawn(parseClaudeResponseTranscript(rewound.join('\n')))).toEqual([
+      [1, 'first prompt'],
+      [1, 'first answer'],
+      [1, 'Conversation compacted'],
+      [2, 'instead'],
+    ]);
+  });
+
+  it('draws a /compact that was queued while Claude worked once, above its divider', () => {
+    const lines = [
+      row(user('first prompt'), 'u1', null),
+      row(assistant('first answer'), 'a1', 'u1'),
+      row(queued('/compact'), 'q1', 'a1'),
+      row(
+        JSON.stringify({ type: 'system', subtype: 'compact_boundary', compactMetadata: { trigger: 'manual' } }),
+        'b1',
+        null
+      ),
+      row(user('<command-name>/compact</command-name>'), 'k1', 'b1'),
+    ];
+    expect(parseClaudeResponseTranscript(lines.join('\n')).messages.map((m) => m.text)).toEqual([
+      'first prompt',
+      'first answer',
+      '/compact',
+      'Conversation compacted',
+    ]);
+  });
+
   it('follows a rewind to a prompt that was queued while Claude worked', () => {
     const lines = [
       row(user('first prompt'), 'u1', null),
@@ -501,6 +566,33 @@ describe('ClaudeTranscriptReader', () => {
     } finally {
       clearTimeout(timer);
     }
+  });
+
+  it('names an idle compaction once, even when its notice first arrives without its newline', async () => {
+    const boundary = JSON.stringify({
+      type: 'system',
+      subtype: 'compact_boundary',
+      compactMetadata: { trigger: 'auto' },
+    });
+    const notice = JSON.stringify({
+      type: 'system',
+      subtype: 'informational',
+      content: 'Compacted while idle · set idleCompaction to turn this off',
+    });
+    writeFileSync(file, `${user('p')}\n${assistant('a')}\n${boundary}\n`);
+    const reader = new ClaudeTranscriptReader();
+    const before = await reader.read(file);
+    appendFileSync(file, notice);
+    const unfinished = await reader.read(file);
+    appendFileSync(file, '\n');
+    const finished = await reader.read(file);
+    const compactions = (r: typeof before) => r.messages.filter((m) => m.compaction).map((m) => [m.compaction, m.text]);
+    expect(compactions(before)).toEqual([['auto', 'Conversation compacted']]);
+    expect(compactions(unfinished)).toEqual([['idle', 'Compacted while idle']]);
+    expect(compactions(finished)).toEqual([['idle', 'Compacted while idle']]);
+    expect(finished).toEqual(
+      parseClaudeResponseTranscript(`${user('p')}\n${assistant('a')}\n${boundary}\n${notice}\n`)
+    );
   });
 
   it('rejects for a missing file, and reads it once it exists', async () => {

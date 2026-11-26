@@ -52,6 +52,12 @@ export interface ClaudeResponseMessage {
   keepAlive?: boolean;
   /** The output of a `!` command the user ran, as a fenced code block. Claude wrote none of it. */
   shellOutput?: boolean;
+  /**
+   * Where Claude Code compacted the conversation: `manual` (`/compact`), `auto`, or `idle` (an
+   * automatic compaction while the session waited, before the prompt cache expired). The text
+   * is Claude Code's own notice, and Claude wrote none of it.
+   */
+  compaction?: 'manual' | 'auto' | 'idle';
 }
 
 /**
@@ -77,6 +83,11 @@ interface ClaudeTranscriptEntry {
   isSidechain?: boolean;
   isCompactSummary?: boolean;
   message?: { content?: unknown };
+  // A `system` row: `compact_boundary` (with `compactMetadata.trigger`) marks a compaction, and
+  // `informational` carries a notice such as the idle-compaction one (measured on 2.1.331).
+  subtype?: string;
+  content?: unknown;
+  compactMetadata?: { trigger?: unknown };
   // A prompt typed while Claude is working is absorbed mid-turn and recorded
   // ONLY here — the CLI never re-emits it as a `user` row. Every field stays
   // optional and unvalidated: `queued_command` is not a documented CLI
@@ -114,6 +125,12 @@ function isClaudeSyntheticUserMessage(entry: ClaudeTranscriptEntry, text: string
   );
 }
 
+/** Claude Code's notice after a compaction it ran while the session waited (2.1.331). */
+const IDLE_COMPACTION_NOTICE = /^Compacted while idle\b/;
+
+/** The typed command that runs a manual compaction, with or without instructions. */
+const COMPACT_COMMAND = /^\/compact(?:\s|$)/;
+
 /**
  * The key a prompt with no parent keeps its state under: the first prompt of a conversation, and
  * the prompt that replaces it after a rewind to it.
@@ -130,6 +147,8 @@ function isPromptWithoutText(entry: ClaudeTranscriptEntry): boolean {
 /** The parser's state just before a prompt, kept to go back to when the user rewinds past it. */
 interface BranchPoint {
   count: number;
+  /** A manual compaction's divider that ended the state, drawn after the first `count` messages. */
+  compaction?: ClaudeResponseMessage;
   turn: number;
   keepAliveTurn: boolean;
   lastText: string;
@@ -252,9 +271,9 @@ export class ClaudeResponseParser {
    * Called for a prompt the user sent, before the parser draws it. When the prompt follows a row
    * that an earlier prompt followed too, and that row is not the one just before it, the user
    * rewound: the state goes back to where it was before that earlier prompt. Otherwise the
-   * state before this prompt is kept under the row it follows.
+   * state before this prompt is kept under the row it follows, and that row is returned.
    */
-  private followBranch(entry: ClaudeTranscriptEntry): void {
+  private followBranch(entry: ClaudeTranscriptEntry): string | null {
     const parent =
       entry.parentUuid === null
         ? ROOT_BRANCH_POINT
@@ -262,7 +281,7 @@ export class ClaudeResponseParser {
           ? entry.parentUuid
           : null;
     const uuid = typeof entry.uuid === 'string' && entry.uuid ? entry.uuid : null;
-    if (!parent || !uuid || this.promptUuids.has(uuid)) return;
+    if (!parent || !uuid || this.promptUuids.has(uuid)) return null;
     this.promptUuids.add(uuid);
     const point = this.branchPoints.get(parent);
     if (!point) {
@@ -275,11 +294,12 @@ export class ClaudeResponseParser {
         userFragments: [...this.currentUserFragments],
         assistantFragments: [...this.currentAssistantFragments],
       });
-      return;
+      return parent;
     }
-    if (parent === this.lastRowUuid) return;
+    if (parent === this.lastRowUuid) return null;
     // `result()` and `clone()` copy the array, so no earlier answer sees it shrink.
     this.messages.length = point.count;
+    if (point.compaction) this.messages.push(point.compaction);
     this.turn = point.turn;
     this.keepAliveTurn = point.keepAliveTurn;
     this.lastText = point.lastText;
@@ -290,11 +310,16 @@ export class ClaudeResponseParser {
     for (const [key, later] of this.branchPoints) {
       if (later.count > point.count) this.branchPoints.delete(key);
     }
+    return null;
   }
 
-  /** Whether the last message is a queued copy of `text`, which this row confirms. */
+  /**
+   * Whether the last message is a queued copy of `text`, which this row confirms. A `/compact`
+   * row comes after the divider of its own compaction, so the copy can sit before a divider.
+   */
   private isQueuedCopy(text: string): boolean {
-    const last = this.messages.at(-1);
+    const end = this.messages.at(-1);
+    const last = end?.compaction ? this.messages.at(-2) : end;
     return last?.queued === true && last.text === text;
   }
 
@@ -344,6 +369,44 @@ export class ClaudeResponseParser {
       return;
     }
 
+    // A compaction is drawn where it happened. Claude Code follows an idle compaction's
+    // boundary row with a notice that says so, and the notice then names the boundary.
+    if (entry.type === 'system') {
+      if (entry.subtype === 'compact_boundary') {
+        this.messages.push({
+          kind: 'response',
+          label: 'Response',
+          role: 'assistant',
+          text: 'Conversation compacted',
+          timestamp: entry.timestamp,
+          turn: this.turn,
+          compaction: entry.compactMetadata?.trigger === 'manual' ? 'manual' : 'auto',
+        });
+        return;
+      }
+      const notice = typeof entry.content === 'string' ? entry.content : '';
+      if (entry.subtype !== 'informational' || !IDLE_COMPACTION_NOTICE.test(notice)) return;
+      // The notice goes on with a settings tip after a `·`, which Claude Code follows with a
+      // no-break space.
+      const text = notice.split(/\s+·\s+/)[0].trim();
+      const boundary = this.messages.at(-1);
+      if (boundary?.compaction === 'auto') {
+        // A new object, never an edit: an earlier answer and a clone share the old one.
+        this.messages[this.messages.length - 1] = { ...boundary, text, compaction: 'idle' };
+      } else {
+        this.messages.push({
+          kind: 'response',
+          label: 'Response',
+          role: 'assistant',
+          text,
+          timestamp: entry.timestamp,
+          turn: this.turn,
+          compaction: 'idle',
+        });
+      }
+      return;
+    }
+
     if (entry.type === 'user') {
       const text = extractClaudeText(entry.message?.content, '\n').trim();
       // A slash command the user typed is drawn as typed (`/dual-review`), not as its tags.
@@ -378,10 +441,29 @@ export class ClaudeResponseParser {
         // The row's own uuid tells a replay from the same command sent again with no reply between.
         const uuid = typeof entry.uuid === 'string' && entry.uuid ? entry.uuid : null;
         const replayed = uuid !== null && this.promptUuids.has(uuid);
-        this.followBranch(entry);
+        const recorded = this.followBranch(entry);
         if (uuid) this.promptUuids.add(uuid);
         if (replayed) return;
         if (uuid === null ? this.currentUserFragments.has(typed) : this.isQueuedCopy(typed)) return;
+        // Claude Code writes `/compact` after the compaction it ran: the boundary, the summary,
+        // then the command, whose own timestamp is the earlier one (measured on 2.1.340). The
+        // command goes before its divider, where the user typed it, and the divider joins its turn.
+        const boundary = this.messages.at(-1);
+        if (boundary?.compaction === 'manual' && COMPACT_COMMAND.test(typed)) {
+          this.messages.pop();
+          // The state kept before the command ended with the divider. It now sits after the
+          // command, so the point keeps it apart: a rewind to before the command draws the
+          // divider again, since the compaction stays in the chain. A new object: a clone
+          // shares the old one.
+          const point = recorded ? this.branchPoints.get(recorded) : undefined;
+          if (recorded && point) {
+            this.branchPoints.set(recorded, { ...point, count: this.messages.length, compaction: boundary });
+          }
+          this.pushUserMessage(typed, entry.timestamp, false);
+          // A new object, never an edit: an earlier answer and a clone share the old one.
+          this.messages.push({ ...boundary, turn: this.turn });
+          return;
+        }
         this.pushUserMessage(typed, entry.timestamp, false);
         return;
       }
