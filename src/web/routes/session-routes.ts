@@ -3274,8 +3274,11 @@ export function registerSessionRoutes(
         return {
           text: parsed.text,
           timestamp: parsed.timestamp,
-          // A `!` command's output is no answer of Claude's, so a turn holding only that is unanswered.
-          messages: selectLastAnsweredTurn(parsed.messages.filter((message) => !message.shellOutput)),
+          // A `!` command's output and a compaction are no answer of Claude's, so a turn holding
+          // only those is unanswered.
+          messages: selectLastAnsweredTurn(
+            parsed.messages.filter((message) => !message.shellOutput && !message.compaction)
+          ),
         };
       }
       return wantsMessages
@@ -3300,6 +3303,54 @@ export function registerSessionRoutes(
     // The same reader as lastResponseFor(), so a `/` parses only what was appended since.
     return (await claudeTranscripts.read(path).catch(() => null))?.skills ?? [];
   }
+
+  /**
+   * Read the composer of a session the chat view shows, once, now, and answer what it holds: text
+   * typed but not sent (`composerDraft`) and the faint suggestion (`promptSuggestion`). The same
+   * values reach every page as `session:updated`. The read is a synchronous screen capture, so
+   * the reader spaces a session's reads at least two seconds apart (`read: false` for a skipped
+   * one, which answers with the last values). Only a local Claude pane is read.
+   */
+  app.post('/api/sessions/:id/composer-read', async (req) => {
+    const { id } = req.params as { id: string };
+    const session = findSessionOrFail(ctx, id, req);
+    const result = ctx.readComposer?.(session.id) ?? null;
+    return {
+      success: true,
+      data: {
+        read: result !== null,
+        // Only a read that ran can say; false means a dialog or picker holds the composer's place.
+        composerOnScreen: result?.composerOnScreen,
+        // Absent when empty, as in the session state.
+        composerDraft: session.composerDraft || undefined,
+        promptSuggestion: session.promptSuggestion || undefined,
+      },
+    };
+  });
+
+  /**
+   * Clear the text typed but not sent in a session's composer, for the chat view's Clear button.
+   * The reader presses Ctrl+C once, and only after a fresh read shows text in the composer of an
+   * idle session, because the same key stops a turn and, on an empty composer, arms Claude Code's
+   * exit (`PromptSuggestionReader.clearDraft`). `cleared: false` means the composer held nothing.
+   * A running turn answers `SESSION_BUSY`, a dialog in the composer's place `CONFLICT`, a second
+   * clear within a few seconds `RATE_LIMITED`, and a pane that cannot be read `OPERATION_FAILED`.
+   */
+  app.post('/api/sessions/:id/composer-clear', async (req) => {
+    const { id } = req.params as { id: string };
+    const session = findSessionOrFail(ctx, id, req);
+    const outcome = ctx.clearComposer?.(session.id) ?? 'unreadable';
+    if (outcome === 'cleared' || outcome === 'empty') {
+      return { success: true, data: { cleared: outcome === 'cleared' } };
+    }
+    if (outcome === 'busy')
+      return createErrorResponse(ApiErrorCode.SESSION_BUSY, 'Claude is working; stop the turn first');
+    if (outcome === 'covered') return createErrorResponse(ApiErrorCode.CONFLICT, 'A dialog covers the input box');
+    if (outcome === 'too-soon') {
+      return createErrorResponse(ApiErrorCode.RATE_LIMITED, 'The input box was cleared a moment ago');
+    }
+    return createErrorResponse(ApiErrorCode.OPERATION_FAILED, 'The input box could not be read');
+  });
 
   /**
    * GET /api/sessions/:id/slash-commands: what the chat view's `/` menu offers for a session

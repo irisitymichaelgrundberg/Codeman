@@ -158,19 +158,23 @@ describe('composerIsEmpty', () => {
   const glyph = '\u276f';
   const rule = '─'.repeat(20);
   it('reads the last composer down to its bottom rule: empty, a draft, or nothing to read', () => {
-    expect(composerIsEmpty(`transcript\n${glyph}\u00a0\n${rule}\n  bypass permissions on`, glyph)).toBe(true);
-    expect(composerIsEmpty(`${glyph} old prompt\n● ok\n${glyph} half a draft\n${rule}`, glyph)).toBe(false);
+    expect(composerIsEmpty(`transcript\n${rule}\n${glyph}\u00a0\n${rule}\n  bypass permissions on`, glyph)).toBe(true);
+    expect(composerIsEmpty(`${glyph} old prompt\n● ok\n${rule}\n${glyph} half a draft\n${rule}`, glyph)).toBe(false);
     expect(composerIsEmpty('Accessing workspace:\n  Yes, I trust this folder', glyph)).toBeUndefined();
     expect(composerIsEmpty(`${glyph} anything\n${rule}`, '')).toBeUndefined();
   });
 
   it('sees a draft that opens with a newline, on the continuation lines under a blank glyph line', () => {
-    expect(composerIsEmpty(`${glyph} \n  unfinished draft\n${rule}\n  bypass permissions on`, glyph)).toBe(false);
+    expect(composerIsEmpty(`${rule}\n${glyph} \n  unfinished draft\n${rule}\n  bypass permissions on`, glyph)).toBe(
+      false
+    );
   });
 
   it('never takes an indented draft line holding the glyph or a rule for the composer edges', () => {
-    expect(composerIsEmpty(`${glyph} explain this terminal prompt:\n  ${glyph}\n${rule}`, glyph)).toBe(false);
-    expect(composerIsEmpty(`${glyph} \n  ${rule} under the line\n${rule}\n  bypass permissions on`, glyph)).toBe(false);
+    expect(composerIsEmpty(`${rule}\n${glyph} explain this terminal prompt:\n  ${glyph}\n${rule}`, glyph)).toBe(false);
+    expect(
+      composerIsEmpty(`${rule}\n${glyph} \n  ${rule} under the line\n${rule}\n  bypass permissions on`, glyph)
+    ).toBe(false);
   });
 
   it('gives no verdict without the bottom rule that bounds the composer', () => {

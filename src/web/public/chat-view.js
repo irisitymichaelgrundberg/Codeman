@@ -17,7 +17,8 @@
  *   switch without choosing it). Hidden, it changes nothing else: the session keeps its view,
  *   and Alt+Shift+C still switches.
  * - Live updates: the conversation is re-read (debounced) on the session's `transcript:update`,
- *   `session:working` and `session:idle`. Nothing is read while the chat view is hidden.
+ *   `session:working` and `session:idle`. `transcript:tool_start` names the running tool in the
+ *   status line. Nothing is read while the chat view is hidden.
  * - Sending: `POST /api/sessions/:id/input` with `useMux: true`, so the server pastes the text,
  *   presses Enter and re-presses it while the prompt still sits in Claude's composer. The
  *   browser's WebSocket path writes raw bytes and arms no such check. A `clientId` of this page
@@ -69,6 +70,19 @@ const CHAT_VIEW_SEND_BACKOFF_MS = 600;
  * idle event does not expire it: Claude may not have recorded it yet.
  */
 const CHAT_VIEW_IDLE_GRACE_MS = 2000;
+
+// How long the chat view waits before it reads the screen a second time: after a slash command,
+// whose dialog can paint late, and after a read the server skipped because another page had just
+// asked for one.
+const CHAT_VIEW_DRAFT_RECHECK_MS = 2500;
+
+// How long after a slash command the chat view looks for a dialog in its pane. Claude Code draws
+// some (the trust question `/add-dir` asks about a new folder) in the composer's place, with no hook.
+const CHAT_VIEW_SCREEN_CHECK_MS = 1500;
+
+// While such a dialog's notice shows, the chat view reads the screen this often, so the notice goes
+// once the dialog is answered (in the terminal, or on another device).
+const CHAT_VIEW_SCREEN_POLL_MS = 3000;
 /**
  * How long a sent slash command stays drawn as pending when it started no turn. Claude writes
  * some commands to the transcript (the reader draws them as typed, which confirms the pending
@@ -253,6 +267,42 @@ Object.assign(CodemanApp.prototype, {
     });
     dialog.append(dialogText, dialogBtn);
 
+    // Text typed in Claude's composer but never sent (SessionState.composerDraft). The transcript
+    // never holds it, so without this notice the chat view looks empty while the terminal shows it.
+    const draft = document.createElement('div');
+    draft.className = 'chat-view-draft';
+    draft.setAttribute('role', 'status');
+    draft.hidden = true;
+    const draftLabel = document.createElement('span');
+    draftLabel.className = 'chat-view-draft-label';
+    draftLabel.textContent = "Unsent text in the terminal's input box:";
+    const draftText = document.createElement('div');
+    draftText.className = 'chat-view-draft-text';
+    // The text is the user's or a caller's, so i18n.js must not translate it.
+    draftText.setAttribute('data-i18n-skip', '');
+    const draftTerm = document.createElement('button');
+    draftTerm.type = 'button';
+    draftTerm.className = 'chat-view-btn chat-view-btn-primary';
+    draftTerm.textContent = 'Open terminal';
+    draftTerm.addEventListener('click', () => {
+      const id = this.activeSessionId;
+      if (!id) return;
+      this.setChatViewMode(id, 'terminal');
+      this.terminal?.focus?.();
+    });
+    // Throws the text away (one Ctrl+C in the pane, `_chatViewClearDraft`), for text the user
+    // does not want, such as a prompt `/rewind` put back.
+    const draftClear = document.createElement('button');
+    draftClear.type = 'button';
+    draftClear.className = 'chat-view-btn';
+    draftClear.textContent = 'Clear';
+    draftClear.title = "Throw away the unsent text in the terminal's input box";
+    draftClear.addEventListener('click', () => this._chatViewClearDraft());
+    const draftActions = document.createElement('div');
+    draftActions.className = 'chat-view-draft-actions';
+    draftActions.append(draftTerm, draftClear);
+    draft.append(draftLabel, draftText, draftActions);
+
     const status = document.createElement('div');
     status.className = 'chat-view-status';
     status.setAttribute('role', 'status');
@@ -265,10 +315,15 @@ Object.assign(CodemanApp.prototype, {
     statusBody.className = 'chat-view-status-body';
     const statusText = document.createElement('div');
     statusText.className = 'chat-view-status-text';
-    // The row always holds a character, so the status line keeps its height while it is hidden,
-    // and the conversation above it never moves when it appears.
+    // Both rows always hold a character, so the status line keeps its two rows of height while
+    // it is hidden or blank, and the conversation above it never moves when it appears.
     statusText.textContent = '\u00a0';
-    statusBody.append(statusText);
+    // This line shows the command under a described Bash call, as the CLI draws it.
+    const statusSub = document.createElement('div');
+    statusSub.className = 'chat-view-status-sub';
+    statusSub.hidden = true;
+    statusSub.textContent = '\u00a0';
+    statusBody.append(statusText, statusSub);
     status.append(statusDot, statusBody);
 
     const composer = document.createElement('form');
@@ -321,14 +376,15 @@ Object.assign(CodemanApp.prototype, {
     composer.append(slashMenu, input, actions);
 
     // The status line follows the last message, inside the scrolling area, so an eye watching
-    // the newest output finds it there and not at the bottom of the window. It keeps its row
+    // the newest output finds it there and not at the bottom of the window. It keeps its two rows
     // while hidden (styles.css), so its coming and going never moves the conversation.
     scroller.insertBefore(status, empty);
-    root.append(scroller, dialog, composer);
+    root.append(scroller, draft, dialog, composer);
     wrap.append(root, toggle);
 
     input.addEventListener('keydown', (ev) => {
       if (this._chatViewSlashKey(ev)) return;
+      if (this._chatViewUseSuggestion(ev)) return;
       // Firefox and Chromium insert nothing for Alt+Enter in a textarea, so the box adds the
       // line itself. The preventDefault also stops a second line where the browser does add one
       // (Option+Return on macOS), and the input event autosizes the box and saves the draft.
@@ -455,8 +511,14 @@ Object.assign(CodemanApp.prototype, {
       thread,
       empty,
       dialog,
+      draft,
+      draftText,
+      draftClear,
+      // A clear request is on its way, so the button stays off until it answers.
+      draftClearing: false,
       status,
       statusText,
+      statusSub,
       input,
       sendBtn,
       stopBtn,
@@ -475,6 +537,7 @@ Object.assign(CodemanApp.prototype, {
       pending: [],
       reloadTimer: null,
       statusTimer: null,
+      screenTimer: null,
       loading: false,
       reloadAgain: false,
       // The sessions with a send in flight. One per session, so a send that keeps retrying on
@@ -713,23 +776,35 @@ Object.assign(CodemanApp.prototype, {
       view.slashDismissed = false;
       view.keys = [];
       view.lastMessages = [];
-      // Another session's conversation opens at its bottom.
+      // Another session's conversation opens at its bottom, with no command row from the last.
       view.stuck = true;
+      view.statusSub.hidden = true;
       view.thread.replaceChildren(...this._chatViewPendingEls(id));
       view.empty.hidden = true;
       view.input.value = this._chatViewDrafts().get(id) || '';
       this._chatViewAutosize();
     }
     const agent = this._getResponseViewerAgentLabel?.() || 'Claude';
-    view.input.placeholder = this._chatViewTouchPrimary()
-      ? this._chatViewT('Message {agent}', { agent })
-      : this._chatViewT('Message {agent} (Enter to send, Shift+Enter for a new line)', { agent });
+    // The CLI's suggested next prompt takes the placeholder, as it takes the CLI's empty composer;
+    // Tab fills it in (_chatViewUseSuggestion). It is never sent without the user.
+    const suggestion = this._chatViewSuggestion(id);
+    view.input.placeholder = suggestion
+      ? suggestion
+      : this._chatViewTouchPrimary()
+        ? this._chatViewT('Message {agent}', { agent })
+        : this._chatViewT('Message {agent} (Enter to send, Shift+Enter for a new line)', { agent });
     view.root.querySelector('.chat-view-dialog-text').textContent =
       `${agent} is waiting for your answer in the terminal.`;
     this._chatViewSyncDialog(id);
+    this._chatViewSyncDraft(id);
     this._chatViewRenderStatus();
     this._chatViewSyncComposer();
-    if (previousId !== id || !wasShowing) this._chatViewReload({ immediate: true });
+    if (previousId !== id || !wasShowing) {
+      this._chatViewReload({ immediate: true });
+      // A draft can sit in a session that never ended a turn, the only time the server reads the
+      // composer by itself.
+      this._chatViewReadScreen(id, { again: false });
+    }
     // A terminal that already has focus fires no new focusin, so hardware-keyboard input would
     // keep reaching the pane behind the chat view. Move that focus to the conversation now,
     // whatever the tab-switch rule says: focusing the conversation opens no soft keyboard.
@@ -744,6 +819,8 @@ Object.assign(CodemanApp.prototype, {
       clearInterval(this._chatView.statusTimer);
       this._chatView.statusTimer = null;
     }
+    clearTimeout(this._chatView.screenTimer);
+    this._chatView.screenTimer = null;
     this._chatViewSlashClose();
     this._chatView.root.hidden = true;
     this._chatView.toggle.hidden = true;
@@ -759,7 +836,10 @@ Object.assign(CodemanApp.prototype, {
   _chatViewForget(sessionId) {
     this._chatViewDrafts().delete(sessionId);
     this._chatViewPickerSessions?.delete(sessionId);
+    this._chatViewScreenDialogs?.delete(sessionId);
+    this._chatViewComposerPids?.delete(sessionId);
     this._chatViewClearedAfter?.delete(sessionId);
+    this._chatViewTools?.delete(sessionId);
     this._chatViewTurnStarts?.delete(sessionId);
     this._chatViewIdleSeen?.delete(sessionId);
     this._chatViewKeepAliveTurns?.delete(sessionId);
@@ -780,6 +860,28 @@ Object.assign(CodemanApp.prototype, {
     if (data?.sessionId && data.sessionId === this._chatView?.sessionId && this._chatViewShowing()) {
       this._chatViewReload();
     }
+  },
+
+  /** SSE `transcript:tool_start`: say in the status line what the running tool works on. */
+  _onChatViewToolStart(data) {
+    if (!data?.sessionId || typeof data.toolName !== 'string') return;
+    if (!this._chatViewTools) this._chatViewTools = new Map();
+    this._chatViewTools.set(data.sessionId, {
+      name: data.toolName,
+      detail: typeof data.detail === 'string' ? data.detail : '',
+      command: typeof data.command === 'string' ? data.command : '',
+    });
+    if (data.sessionId === this._chatView?.sessionId) this._chatViewRenderStatus();
+  },
+
+  /**
+   * SSE `transcript:tool_end`, through app.js `_onTranscriptToolEnd`: the tool finished, so the
+   * status line stops naming it and says "Working" until the next tool starts.
+   */
+  _onChatViewToolEnd(data) {
+    if (!data?.sessionId) return;
+    this._chatViewTools?.delete(data.sessionId);
+    if (data.sessionId === this._chatView?.sessionId) this._chatViewRenderStatus();
   },
 
   /**
@@ -803,6 +905,7 @@ Object.assign(CodemanApp.prototype, {
     if (idle) {
       this._chatViewIdleSeen.add(sessionId);
       this._chatViewTurnStarts.delete(sessionId);
+      this._chatViewTools?.delete(sessionId);
       // A prompt submitted before this turn ended is in the transcript by now, unless Claude
       // turned it into something it does not record as a prompt: the next draw lets it go.
       const now = Date.now();
@@ -827,10 +930,13 @@ Object.assign(CodemanApp.prototype, {
   },
 
   /**
-   * Whether the pane shows a dialog (permission, question, plan approval). Text and Enter sent
-   * then would go into the dialog, and the Enter could pick its highlighted option.
+   * Whether a dialog waits in the pane: a hook reported one, or the last screen read found no
+   * composer, because Claude Code drew a dialog or picker in its place (`_chatViewScreenDialogs`).
+   * Text and Enter sent then would go into the dialog, and the Enter could pick its highlighted
+   * option.
    */
   _chatViewDialogPending(sessionId) {
+    if (this._chatViewScreenDialogs?.has(sessionId)) return true;
     const hooks = this.pendingHooks?.get(sessionId);
     return !!hooks && (hooks.has('permission_prompt') || hooks.has('elicitation_dialog'));
   },
@@ -839,6 +945,186 @@ Object.assign(CodemanApp.prototype, {
     const view = this._chatView;
     if (!view) return;
     view.dialog.hidden = !this._chatViewDialogPending(sessionId);
+    this._chatViewSyncDraft(sessionId);
+  },
+
+  // ─── Unsent text in Claude's composer ────────────────────────
+
+  /**
+   * Text typed in the CLI's composer but not sent, for `sessionId` (SessionState.composerDraft),
+   * or ''. A pane with no live agent (exited, or not started) has no composer, so it has none.
+   */
+  _chatViewComposerDraft(sessionId) {
+    const session = this.sessions?.get(sessionId);
+    if (!session?.pid || session.paneExit) return '';
+    const text = session.composerDraft;
+    return typeof text === 'string' ? text.trim() : '';
+  },
+
+  /**
+   * Show the unsent text, except while a dialog covers the composer: the text is still there
+   * under the dialog, but the dialog's own notice says what the terminal waits for.
+   */
+  _chatViewSyncDraft(sessionId) {
+    const view = this._chatView;
+    if (!view) return;
+    const text = this._chatViewComposerDraft(sessionId);
+    view.draftText.textContent = text;
+    view.draft.hidden = !text || this._chatViewDialogPending(sessionId);
+    this._chatViewSyncDraftClear();
+  },
+
+  /**
+   * The Clear button is off while a clear request is on its way and while a turn runs: the
+   * server's Ctrl+C would stop the turn, so it refuses one then.
+   */
+  _chatViewSyncDraftClear() {
+    const view = this._chatView;
+    if (!view?.draftClear) return;
+    view.draftClear.disabled = view.draftClearing || this._chatViewBusy(view.sessionId);
+  },
+
+  /**
+   * Throw away the unsent text in the composer of the session in view. The server presses Ctrl+C
+   * once, and only after a fresh read shows text in the composer of an idle session
+   * (`POST /api/sessions/:id/composer-clear`). A refusal is said in a toast.
+   */
+  async _chatViewClearDraft() {
+    const view = this._chatView;
+    const sessionId = view?.sessionId;
+    if (!sessionId || view.draftClearing) return;
+    view.draftClearing = true;
+    this._chatViewSyncDraftClear();
+    try {
+      const res = await this._api(`/api/sessions/${encodeURIComponent(sessionId)}/composer-clear`, {
+        method: 'POST',
+      });
+      let body = null;
+      try {
+        body = res ? await res.json() : null;
+      } catch {
+        body = null;
+      }
+      if (res?.ok && body?.success) {
+        // The composer is empty now (or held nothing): the server publishes the same through
+        // `session:updated`, and its read a moment later corrects this if text is still there.
+        const session = this.sessions?.get(sessionId);
+        if (session) delete session.composerDraft;
+        if (this._chatView?.sessionId === sessionId) this._chatViewSync();
+        return;
+      }
+      const code = body?.errorCode;
+      const message =
+        code === 'SESSION_BUSY'
+          ? 'A turn is running. Stop it first, then clear the input box.'
+          : code === 'CONFLICT'
+            ? 'A dialog covers the input box. Open the terminal to answer it.'
+            : code === 'RATE_LIMITED'
+              ? 'The input box was cleared a moment ago. Try again in a few seconds.'
+              : 'Could not clear the input box.';
+      this.showToast?.(this._chatViewT(message), 'warning');
+    } finally {
+      view.draftClearing = false;
+      this._chatViewSyncDraftClear();
+    }
+  },
+
+  /**
+   * Ask the server to read the composer now (`POST /api/sessions/:id/composer-read`). The answer
+   * comes back here and, when it changed, to every page as `session:updated`. The server skips a
+   * read that follows the last one too closely and answers with what it last read, and the
+   * answer is returned so a caller can tell (`read: false`).
+   *
+   * A read that ran also says whether the composer is on screen. When it is not, Claude Code
+   * shows a dialog or picker in its place, which the chat view treats like a hook's dialog: the
+   * notice shows and Send is refused. Only a live agent that has shown its composer counts
+   * (`_chatViewPaneShowedComposer`), because an exited one or one still starting has none either.
+   */
+  async _chatViewReadComposer(sessionId) {
+    const data = await this._apiJson(`/api/sessions/${encodeURIComponent(sessionId)}/composer-read`, {
+      method: 'POST',
+    });
+    const session = this.sessions?.get(sessionId);
+    if (!session || !data || typeof data !== 'object') {
+      // A failed request leaves the dialog notice as it was, so keep reading until one answers.
+      this._chatViewScheduleScreenPoll(sessionId);
+      return null;
+    }
+    let changed = false;
+    if (data.read === true && typeof data.composerOnScreen === 'boolean') {
+      if (!this._chatViewScreenDialogs) this._chatViewScreenDialogs = new Set();
+      if (data.composerOnScreen && session.pid) {
+        if (!this._chatViewComposerPids) this._chatViewComposerPids = new Map();
+        this._chatViewComposerPids.set(sessionId, session.pid);
+      }
+      const dialog = !data.composerOnScreen && this._chatViewPaneShowedComposer(sessionId, session);
+      if (dialog !== this._chatViewScreenDialogs.has(sessionId)) {
+        if (dialog) this._chatViewScreenDialogs.add(sessionId);
+        else this._chatViewScreenDialogs.delete(sessionId);
+        changed = true;
+      }
+    }
+    const draft = typeof data.composerDraft === 'string' ? data.composerDraft : '';
+    if ((session.composerDraft || '') !== draft) {
+      if (draft) session.composerDraft = draft;
+      else delete session.composerDraft;
+      changed = true;
+    }
+    if (changed && this._chatView?.sessionId === sessionId) this._chatViewSync();
+    this._chatViewScheduleScreenPoll(sessionId);
+    return data;
+  },
+
+  /**
+   * Whether the agent in the pane has drawn its composer, so a screen without one means a dialog
+   * covers it. A live agent still starting up has drawn none: its first screen read finds no
+   * composer for a second or two, and that is not a dialog. The pid this page last saw the
+   * composer under answers it. With no such sighting, as on a page loaded onto a running session,
+   * a prompt sent earlier stands in for one, because the composer took that prompt.
+   */
+  _chatViewPaneShowedComposer(sessionId, session) {
+    if (!session.pid || session.paneExit) return false;
+    const seenUnder = this._chatViewComposerPids?.get(sessionId);
+    if (seenUnder !== undefined) return seenUnder === session.pid;
+    return !!session.lastSubmitAt;
+  },
+
+  /**
+   * Keep reading the screen for the session in view while a screen-read dialog notice shows, and
+   * while its live agent has not yet shown this page a composer (a pane still starting up).
+   */
+  _chatViewScheduleScreenPoll(sessionId) {
+    const view = this._chatView;
+    if (!view || view.sessionId !== sessionId) return;
+    clearTimeout(view.screenTimer);
+    view.screenTimer = null;
+    const session = this.sessions?.get(sessionId);
+    const starting = !!session?.pid && !session.paneExit && this._chatViewComposerPids?.get(sessionId) !== session.pid;
+    if ((!this._chatViewScreenDialogs?.has(sessionId) && !starting) || !this._chatViewShowing()) return;
+    view.screenTimer = setTimeout(() => {
+      view.screenTimer = null;
+      if (view.sessionId === sessionId && this._chatViewShowing()) void this._chatViewReadComposer(sessionId);
+    }, CHAT_VIEW_SCREEN_POLL_MS);
+  },
+
+  /**
+   * Read the screen now, and once more {@link CHAT_VIEW_DRAFT_RECHECK_MS} later when `again` is
+   * set or the server skipped the read. The server reads one session at most every two seconds,
+   * for every page together, so a read just after another page's is skipped.
+   */
+  async _chatViewReadScreen(sessionId, { again }) {
+    const data = await this._chatViewReadComposer(sessionId);
+    if (again || data?.read === false) {
+      setTimeout(() => void this._chatViewReadComposer(sessionId), CHAT_VIEW_DRAFT_RECHECK_MS);
+    }
+  },
+
+  /**
+   * A slash command was sent: look for a dialog it opened in the composer's place. The screen is
+   * read twice, because a dialog can paint after the first read.
+   */
+  _chatViewCheckScreenSoon(sessionId) {
+    setTimeout(() => void this._chatViewReadScreen(sessionId, { again: true }), CHAT_VIEW_SCREEN_CHECK_MS);
   },
 
   /** Whether `sessionId` runs a turn the chat view shows: busy, and not Codeman's keep-alive turn. */
@@ -852,22 +1138,46 @@ Object.assign(CodemanApp.prototype, {
     if (!view) return;
     const session = this.sessions?.get(view.sessionId);
     const busy = this._chatViewBusy(view.sessionId);
-    // Keep the view pinned to the bottom when the status line appears under the last message,
-    // if the reader was already there.
+    this._chatViewSyncDraftClear();
+    // Between turns the agent can still have work running: a background shell, a monitor, a
+    // workflow. The server reads that off the CLI's screen (`watching`, e.g. "1 shell"), and the
+    // line says so the way the CLI's own turn-end line does.
+    const background = !busy && typeof session?.watching === 'string' && session.watching !== '';
+    // Keep the view pinned to the bottom when the status line appears or grows under the last
+    // message, if the reader was already there.
     const atBottom = view.stuck;
-    view.status.hidden = !busy;
+    view.status.hidden = !busy && !background;
+    if (!busy) view.statusSub.hidden = true;
+    view.status.classList.toggle('chat-view-status--background', background);
+    if (background) {
+      view.statusText.textContent = `${session.watching} ${this._chatViewT('still running')}`;
+      view.statusSub.hidden = true;
+      view.statusSub.textContent = '\u00a0';
+    }
     if (!busy && view.sessionId) {
       if (!this._chatViewIdleSeen) this._chatViewIdleSeen = new Set();
       this._chatViewIdleSeen.add(view.sessionId);
     }
     if (busy) {
-      const activity = this._chatViewT('Working');
+      const helpers = window.CodemanChatView;
+      // A compaction runs no tools, and the last tool seen belongs to the turn before it.
+      const compacting = this._chatViewCompacting();
+      const tool = compacting ? undefined : this._chatViewTools?.get(view.sessionId);
+      const activity = compacting
+        ? this._chatViewT('Compacting conversation')
+        : helpers.activity(tool?.name, tool?.detail, session?.workingDir, tool?.command, (text) =>
+            // `{what}` maps to itself, so the template keeps its slot through interpolation.
+            this._chatViewT(text, { what: '{what}' })
+          );
       // The turn's start: seen live (session:working after idle), else the last Enter (a page
       // loaded mid-turn), else unknown and left out.
       const startedAt = this._chatViewTurnStarts?.get(view.sessionId) || session?.lastSubmitAt || 0;
-      view.statusText.textContent = startedAt
-        ? `${activity} · ${window.CodemanChatView.elapsed(Date.now() - startedAt)}`
-        : activity;
+      view.statusText.textContent = startedAt ? `${activity} · ${helpers.elapsed(Date.now() - startedAt)}` : activity;
+      // Once a command showed, its row stays until the turn ends, blank while a tool without one
+      // runs. The row holds its space either way (styles.css), so nothing above it moves.
+      const command = tool?.command;
+      view.statusSub.hidden = !command && view.statusSub.hidden;
+      view.statusSub.textContent = command ? `$ ${command}` : '\u00a0';
     }
     // The running time ticks once a second, only while the status line is on screen.
     const ticking = busy && this._chatViewShowing();
@@ -879,12 +1189,35 @@ Object.assign(CodemanApp.prototype, {
     if (atBottom) this._chatViewPin(view);
   },
 
+  /**
+   * Whether Claude's working line says it is compacting (CodemanChatView.compacting). The main
+   * terminal stays attached under the chat view and shows the active session, which is the one
+   * the chat view draws, so its buffer holds the screen Claude draws. Read on each status tick.
+   */
+  _chatViewCompacting() {
+    const buffer = this.terminal?.buffer?.active;
+    if (!buffer || typeof buffer.getLine !== 'function') return false;
+    // The window ends at the last row with text: on a tall terminal whose content does not fill
+    // the screen, Claude's working line sits far above the buffer's blank bottom rows.
+    let end = buffer.length - 1;
+    while (end > 0 && (buffer.getLine(end)?.translateToString(true) ?? '').trim() === '') end--;
+    const rows = [];
+    for (let y = Math.max(0, end - 39); y <= end; y++) {
+      rows.push(buffer.getLine(y)?.translateToString(true) ?? '');
+    }
+    return window.CodemanChatView.compacting(rows);
+  },
+
   _chatViewSyncComposer() {
     const view = this._chatView;
     if (!view) return;
     view.stopBtn.hidden = !this._chatViewBusy(view.sessionId);
     const payload = window.CodemanChatView?.sendPayload(view.input.value);
-    view.sendBtn.disabled = view.sending.has(view.sessionId) || !payload || this._chatViewDialogPending(view.sessionId);
+    view.sendBtn.disabled =
+      view.sending.has(view.sessionId) ||
+      !payload ||
+      this._chatViewDialogPending(view.sessionId) ||
+      !!this._chatViewComposerDraft(view.sessionId);
   },
 
   _chatViewAutosize() {
@@ -965,10 +1298,12 @@ Object.assign(CodemanApp.prototype, {
       const msg = messages[i];
       const previous = i > 0 ? messages[i - 1] : null;
       // Same rule as the Response Viewer's full view: one badge per speaker per turn. A `!`
-      // command's output carries no badge, so a reply after it still shows Claude's.
+      // command's output and a compaction divider carry no badge, so a reply after either
+      // still shows Claude's.
       const continuation =
         !!previous &&
         !previous.shellOutput &&
+        !previous.compaction &&
         previous.role === msg.role &&
         typeof msg.turn === 'number' &&
         previous.turn === msg.turn;
@@ -986,6 +1321,16 @@ Object.assign(CodemanApp.prototype, {
 
   /** One drawn message. A long prompt folds to its first lines. */
   _chatViewBuildMessage(msg, agentLabel, continuation) {
+    // A compaction is a line across the thread with Claude Code's own notice on it.
+    if (msg.compaction) {
+      const divider = document.createElement('div');
+      divider.className = 'chat-view-divider';
+      divider.setAttribute('role', 'separator');
+      const label = document.createElement('span');
+      label.textContent = msg.text;
+      divider.appendChild(label);
+      return divider;
+    }
     const meta = { ...msg, continuation };
     // The output of a `!` command belongs to the command above it: Claude wrote none of it, so
     // it gets no badge of Claude's.
@@ -1146,6 +1491,31 @@ Object.assign(CodemanApp.prototype, {
       if (p.sessionId !== view.sessionId) continue;
       if (helpers.pendingConfirmed(p, view.lastMessages) || p.expireOnRender) this._chatViewDropPending(p);
     }
+  },
+
+  // ─── The suggested next prompt ───────────────────────────────
+
+  /** The CLI's suggested next prompt for `sessionId` (SessionState.promptSuggestion), or ''. */
+  _chatViewSuggestion(sessionId) {
+    const text = this.sessions?.get(sessionId)?.promptSuggestion;
+    return typeof text === 'string' ? text.trim() : '';
+  },
+
+  /**
+   * Tab in an empty message box puts the suggested next prompt in it, for the user to send or
+   * change. True when the key was used. Enter never sends a suggestion on its own.
+   */
+  _chatViewUseSuggestion(ev) {
+    const view = this._chatView;
+    if (!view || ev.key !== 'Tab' || ev.shiftKey || ev.altKey || ev.ctrlKey || ev.metaKey) return false;
+    if (view.input.value !== '') return false;
+    const suggestion = this._chatViewSuggestion(view.sessionId);
+    if (!suggestion) return false;
+    ev.preventDefault();
+    view.input.value = suggestion;
+    view.input.setSelectionRange(suggestion.length, suggestion.length);
+    view.input.dispatchEvent(new Event('input'));
+    return true;
   },
 
   // ─── Sending ─────────────────────────────────────────────────
@@ -1335,6 +1705,11 @@ Object.assign(CodemanApp.prototype, {
       this.showToast?.(`${agent} is waiting for your answer in the terminal.`, 'warning');
       return;
     }
+    // The paste would land after the unsent text, and the Enter would submit both as one prompt.
+    if (this._chatViewComposerDraft(sessionId)) {
+      this.showToast?.("Send or clear the unsent text in the terminal's input box first.", 'warning');
+      return;
+    }
     const limit = window.CodemanInputLimit?.FRAME_MAX_CHARS;
     if (limit && payload.length > limit) {
       this.showToast?.(`Message too long to send (maximum ${limit.toLocaleString()} characters)`, 'error');
@@ -1356,6 +1731,13 @@ Object.assign(CodemanApp.prototype, {
       this._chatViewAutosize();
     }
     this._chatViewDrafts().delete(sessionId);
+    // The CLI drops its suggestion when a prompt goes in; drop the page's copy now rather than
+    // when the turn's state arrives, so the box does not offer it again meanwhile.
+    const session = this.sessions?.get(sessionId);
+    if (session?.promptSuggestion) {
+      delete session.promptSuggestion;
+      if (view.sessionId === sessionId) this._chatViewSync();
+    }
     this._chatViewSyncComposer();
     let sent = false;
     let refusal = '';
@@ -1389,6 +1771,8 @@ Object.assign(CodemanApp.prototype, {
     if (sent) {
       if (intent?.kind === 'clear') this._chatViewClearThread(sessionId);
       if (intent?.kind === 'bare') void this._chatViewOpenPicker(sessionId, intent.name);
+      // Some commands ask a question in the terminal that no hook reports (`/add-dir <folder>`).
+      if (/^\s*\//.test(value)) this._chatViewCheckScreenSoon(sessionId);
     }
     if (sent && pending) {
       pending.postedAt = Date.now();

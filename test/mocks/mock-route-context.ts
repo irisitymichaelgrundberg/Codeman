@@ -10,6 +10,7 @@
 import { vi } from 'vitest';
 import { MockSession, createMockSession } from './mock-session.js';
 import { resolveTerminalHistoryConfig } from '../../src/config/terminal-history.js';
+import type { ComposerClearOutcome } from '../../src/web/prompt-suggestion-reader.js';
 
 /**
  * Creates a mock context that satisfies all port interfaces.
@@ -73,6 +74,9 @@ export function createMockRouteContext(options?: {
       sessions.delete(id);
     }),
     getSessionStateWithRespawn: vi.fn((s: MockSession) => s.toState()),
+    // The chat view's on-demand composer read (prompt-suggestion-reader.ts); null = not read.
+    readComposer: vi.fn((_sessionId: string): { composerOnScreen: boolean } | null => null),
+    clearComposer: vi.fn((_sessionId: string): ComposerClearOutcome => 'unreadable'),
 
     // -- EventPort --
     broadcast: vi.fn(),

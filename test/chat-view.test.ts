@@ -13,6 +13,13 @@
  *   same `clientId` and `seq`, so the server applies it once, and a refused one keeps the text.
  * - A dialog in the pane shows the "waiting in the terminal" notice, and nothing is sent while
  *   it waits: the text and the Enter would go into the dialog.
+ * - Text left unsent in Claude's composer (`composerDraft`) shows in a notice, read once when
+ *   Chat starts showing a session. Nothing is sent while it is there, because the paste would
+ *   join it. A dialog hides the notice, and nothing in it presses Enter.
+ * - A slash command can leave a dialog in the composer's place that no hook reports (`/add-dir`
+ *   asks whether to trust a new folder). The chat view reads the screen after sending one, shows
+ *   the waiting notice while the composer is missing from a live pane, refuses Send, and reads
+ *   again until the composer is back.
  * - Codeman's own keep-alive turn shows no status line and no Stop button.
  * - The toggle chord is swallowed by the xterm key handler, so it never types into the session.
  *
@@ -38,7 +45,9 @@ interface ChatHelpers {
   promptText: (t: string) => string;
   promptCount: (m: Msg[], t: string) => number;
   pendingConfirmed: (p: { text: string; baseline: number }, m: Msg[]) => boolean;
+  activity: (tool?: string, detail?: string, workingDir?: string, command?: string) => string;
   elapsed: (ms: number) => string;
+  compacting: (rows: unknown) => boolean;
   enterSends: (ev: Record<string, unknown>, touch: boolean) => boolean;
   sendPayload: (v: string) => string | null;
   slashQuery: (value: string, caret?: number) => string | null;
@@ -74,6 +83,20 @@ describe('CodemanChatView helpers', () => {
     expect(h.renderPlan([], ['a'])).toEqual({ mode: 'append', from: 0 });
     expect(h.renderPlan(['a', 'b'], ['a', 'x', 'c'])).toEqual({ mode: 'replace' });
     expect(h.renderPlan(['a', 'b'], ['a'])).toEqual({ mode: 'replace' });
+  });
+
+  it("reads a compaction off Claude's working line, and nowhere else on the screen", () => {
+    const box = ['────────────', '❯ ', '────────────', '  ⏵⏵ auto mode on'];
+    // As measured on Claude Code 2.1.332: the working line, then a tip row indented under it.
+    expect(h.compacting(['· Compacting conversation… (0s · ↓ 4 tokens)', '  ⎿  Tip: Run /focus', ...box])).toBe(true);
+    expect(h.compacting(['✽ Compacting conversation… (1s)', '', ...box])).toBe(true);
+    // An ordinary turn, and an answer that quotes the line above Claude's newest row.
+    expect(h.compacting(['✻ Reticulating… (4s · esc to interrupt)', ...box])).toBe(false);
+    expect(h.compacting(['✻ Compacting conversation… (2s)', '● It printed that line.', ...box])).toBe(false);
+    // Text typed into the box is not the working line, and a screen with no box says nothing.
+    expect(h.compacting(['● Done.', '────────────', '❯ ✻ Compacting conversation… (2s)', '────────────'])).toBe(false);
+    expect(h.compacting(['✻ Compacting conversation… (2s)'])).toBe(false);
+    expect(h.compacting(undefined)).toBe(false);
   });
 
   it('keys a message by role, turn and text', () => {
@@ -131,6 +154,22 @@ describe('CodemanChatView helpers', () => {
     expect(h.pendingConfirmed({ text: 'again', baseline: 1 }, msgs)).toBe(false);
     expect(h.pendingConfirmed({ text: 'again', baseline: 0 }, msgs)).toBe(true);
     expect(h.pendingConfirmed({ text: 'missing', baseline: 0 }, msgs)).toBe(false);
+  });
+
+  it('says what the agent is doing the way the CLI does, with workspace paths made relative', () => {
+    expect(h.activity(undefined, '', '/w')).toBe('Working');
+    expect(h.activity('Read', '/w/src/a.ts', '/w')).toBe('Reading src/a.ts');
+    expect(h.activity('Read', '/w/src/a.ts', '/w/')).toBe('Reading src/a.ts');
+    expect(h.activity('Read', '/other/a.ts', '/w')).toBe('Reading /other/a.ts');
+    expect(h.activity('Edit', '/w/app.js', '/w')).toBe('Editing app.js');
+    expect(h.activity('Bash', 'npm test', '/w')).toBe('Running npm test');
+    expect(h.activity('Grep', 'TODO in src', '/w')).toBe('Searching for TODO in src');
+    expect(h.activity('Task', '', '/w')).toBe('Running agent');
+    expect(h.activity('TodoWrite', '', '/w')).toBe('Updating the to-do list');
+    expect(h.activity('mcp__db__query', 'select 1', '/w')).toBe('mcp__db__query: select 1');
+    expect(h.activity('SomethingNew', '', '/w')).toBe('SomethingNew');
+    // A described command: the description alone, as the CLI's headline.
+    expect(h.activity('Bash', 'Listing changes', '/w', 'git diff')).toBe('Listing changes');
   });
 
   it('formats the running time like the CLI', () => {
@@ -241,6 +280,8 @@ interface ChatApp {
     toggle: HTMLElement;
     thread: HTMLElement;
     dialog: HTMLElement;
+    draft: HTMLElement;
+    draftText: HTMLElement;
     input: HTMLTextAreaElement;
     sendBtn: HTMLButtonElement;
     stopBtn: HTMLButtonElement;
@@ -250,7 +291,7 @@ interface ChatApp {
   };
 }
 
-function loadModule(opts: { messages?: Msg[][] } = {}) {
+function loadModule(opts: { messages?: Msg[][]; composer?: () => Record<string, unknown> | null } = {}) {
   const dom = new JSDOM(
     `<!doctype html><body><input type="file" id="attachFileInput" accept="image/*,.pdf">
      <div class="terminal-wrap"><div id="terminalContainer"></div><textarea id="cjkInput"></textarea></div></body>`,
@@ -291,7 +332,13 @@ function loadModule(opts: { messages?: Msg[][] } = {}) {
     },
     _bindResponseViewerInteractions: () => {},
     _api: vi.fn(async () => ({ ok: true, status: 200, json: async () => ({ success: true }) })),
-    _apiJson: vi.fn(async () => ({ messages: pages.length > 1 ? pages.shift() : pages[0] })),
+    _apiJson: vi.fn(async (path: string) =>
+      path.endsWith('/composer-read')
+        ? opts.composer
+          ? opts.composer()
+          : { read: true }
+        : { messages: pages.length > 1 ? pages.shift() : pages[0] }
+    ),
     showToast: vi.fn(),
     _sendInputAsync: vi.fn(),
     terminal: { focus: vi.fn() },
@@ -556,6 +603,25 @@ describe('chat view module', () => {
 
     (nodes[0].querySelector('.chat-view-show-all') as HTMLButtonElement).click();
     expect(app._chatView.thread.children[0].textContent).toContain('log 19');
+  });
+
+  it("draws a compaction as a divider, and keeps Claude's badge on the reply after it", async () => {
+    const messages: (Msg & { compaction?: string })[] = [
+      { role: 'user', text: 'Go on', turn: 1 },
+      { role: 'assistant', text: 'Working on it.', turn: 1 },
+      { role: 'assistant', text: 'Compacted while idle, before the prompt cache expired', turn: 1, compaction: 'idle' },
+      { role: 'assistant', text: 'Done.', turn: 1 },
+    ];
+    const { app } = loadModule({ messages: [messages] });
+    app.setChatViewMode('s1', 'chat');
+    app.onChatViewActiveSession('s1');
+    await settle();
+    const nodes = Array.from(app._chatView.thread.children) as HTMLElement[];
+    expect(nodes).toHaveLength(4);
+    expect(nodes[2].className).toBe('chat-view-divider');
+    expect(nodes[2].getAttribute('role')).toBe('separator');
+    expect(nodes[2].textContent).toBe('Compacted while idle, before the prompt cache expired');
+    expect(nodes[3].classList.contains('rv-msg-cont')).toBe(false);
   });
 
   it("keeps Claude's badge on a reply that follows a `!` command's output in the same turn", async () => {
@@ -1030,6 +1096,59 @@ describe('chat view module', () => {
     scroll(570);
     expect(scroller.scrollTop).toBe(600);
     app.setChatViewMode('s1', 'terminal');
+  });
+
+  it("says the conversation is being compacted, while Claude's working line says so", () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-11-24T12:00:00Z'));
+    try {
+      const { app } = loadModule();
+      app.setChatViewMode('s1', 'chat');
+      app.onChatViewActiveSession('s1');
+      const a = app as unknown as {
+        onChatViewTurnEvent: (id: string, idle: boolean) => void;
+        _onChatViewToolStart: (d: Record<string, string>) => void;
+        _chatView: { statusText: HTMLElement; statusSub: HTMLElement };
+      };
+      app.sessions.set('s1', { id: 's1', mode: 'claude', status: 'busy', workingDir: '/work' });
+      a.onChatViewTurnEvent('s1', false);
+      // A tool from earlier in the turn: auto-compaction can start in the middle of one.
+      a._onChatViewToolStart({ sessionId: 's1', toolName: 'Bash', detail: 'Run the tests', command: 'npm test' });
+      // The main terminal shows the session's screen; the chat view reads the working line off it.
+      const screen = [
+        '● Reading the logs.',
+        '✻ Compacting conversation… (3s · ↓ 341 tokens)',
+        '  ⎿  Tip: Just want the answer? Run /focus now to hide the steps along the way',
+        '────────────────────────────────',
+        '❯ ',
+        '────────────────────────────────',
+        '  ⏵⏵ auto mode on (shift+tab to cycle) · esc to interrupt',
+      ];
+      const rows = { current: screen };
+      (app as unknown as { terminal: unknown }).terminal = {
+        focus: vi.fn(),
+        buffer: {
+          active: {
+            get length() {
+              return rows.current.length;
+            },
+            getLine: (y: number) => ({ translateToString: () => rows.current[y] }),
+          },
+        },
+      };
+      app.onChatViewActiveSession('s1');
+      expect(a._chatView.statusText.textContent).toBe('Compacting conversation · 0s');
+      // The command row keeps its place for the rest of the turn, blank.
+      expect(a._chatView.statusSub.hidden).toBe(false);
+      expect(a._chatView.statusSub.textContent).toBe('\u00a0');
+
+      rows.current = ['✻ Compacting conversation… (9s)', '⏺ Compacted.', '────────', '❯ ', '────────'];
+      app.onChatViewActiveSession('s1');
+      expect(a._chatView.statusText.textContent).toBe('Run the tests · 0s');
+      app.setChatViewMode('s1', 'terminal');
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('sends nothing while a dialog waits in the pane, and keeps the text', async () => {
@@ -1528,29 +1647,198 @@ describe('chat view module', () => {
     expect(view.thread.nextElementSibling).toBe(view.status);
   });
 
+  it('shows the running tool and what it works on, with the turn time', () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-11-24T12:00:00Z'));
+    try {
+      const { app } = loadModule();
+      app.setChatViewMode('s1', 'chat');
+      app.onChatViewActiveSession('s1'); // idle: this page sees the turn begin
+      app.sessions.set('s1', { id: 's1', mode: 'claude', status: 'busy', workingDir: '/work' });
+      const a = app as unknown as {
+        onChatViewTurnEvent: (id: string, idle: boolean) => void;
+        _onChatViewToolStart: (d: Record<string, string>) => void;
+        _chatView: { status: HTMLElement; statusText: HTMLElement; statusSub: HTMLElement; statusTimer: unknown };
+      };
+      a.onChatViewTurnEvent('s1', false);
+      a._onChatViewToolStart({ sessionId: 's1', toolName: 'Read', detail: '/work/src/session.ts' });
+      expect(a._chatView.status.hidden).toBe(false);
+      expect(a._chatView.statusText.textContent).toBe('Reading src/session.ts · 0s');
+      expect(a._chatView.statusTimer).not.toBeNull();
+      expect(a._chatView.statusSub.hidden).toBe(true);
+
+      // A described command: the description is the headline and the command goes under it.
+      a._onChatViewToolStart({
+        sessionId: 's1',
+        toolName: 'Bash',
+        detail: 'Listing every changed region',
+        command: 'git diff -U0 -- .docs/plans',
+      });
+      expect(a._chatView.statusText.textContent).toBe('Listing every changed region · 0s');
+      expect(a._chatView.statusSub.hidden).toBe(false);
+      expect(a._chatView.statusSub.textContent).toBe('$ git diff -U0 -- .docs/plans');
+
+      // The clock is the test's: the running time is exactly what passed.
+      vi.advanceTimersByTime(5000);
+      expect(a._chatView.statusText.textContent).toBe('Listing every changed region · 5s');
+
+      app.sessions.set('s1', { id: 's1', mode: 'claude', status: 'idle', workingDir: '/work' });
+      a.onChatViewTurnEvent('s1', true);
+      expect(a._chatView.status.hidden).toBe(true);
+      expect(a._chatView.statusTimer).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('stops naming a tool once it ends, and says Working until the next one', () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-11-24T12:00:00Z'));
+    try {
+      const { app } = loadModule();
+      app.setChatViewMode('s1', 'chat');
+      app.onChatViewActiveSession('s1');
+      app.sessions.set('s1', { id: 's1', mode: 'claude', status: 'busy', workingDir: '/work' });
+      const a = app as unknown as {
+        onChatViewTurnEvent: (id: string, idle: boolean) => void;
+        _onChatViewToolStart: (d: Record<string, string>) => void;
+        _onChatViewToolEnd: (d: Record<string, unknown>) => void;
+        _chatView: { statusText: HTMLElement; statusSub: HTMLElement };
+      };
+      a.onChatViewTurnEvent('s1', false);
+      a._onChatViewToolStart({ sessionId: 's1', toolName: 'Bash', detail: 'Run the tests', command: 'npm test' });
+      expect(a._chatView.statusText.textContent).toBe('Run the tests · 0s');
+
+      a._onChatViewToolEnd({ sessionId: 's1', toolName: 'Bash', isError: false });
+      expect(a._chatView.statusText.textContent).toBe('Working · 0s');
+      // The command row stays, blank, so the conversation above it does not move.
+      expect(a._chatView.statusSub.hidden).toBe(false);
+      expect(a._chatView.statusSub.textContent).toBe('\u00a0');
+
+      // The turn ends: the row goes with the status line, and the next turn starts without it.
+      app.sessions.get('s1')!.status = 'idle';
+      a.onChatViewTurnEvent('s1', true);
+      expect(a._chatView.statusSub.hidden).toBe(true);
+      app.sessions.get('s1')!.status = 'busy';
+      a.onChatViewTurnEvent('s1', false);
+      expect(a._chatView.statusText.textContent).toBe('Working · 0s');
+      expect(a._chatView.statusSub.hidden).toBe(true);
+      app.setChatViewMode('s1', 'terminal');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("opens the next turn on Working, not on the last turn's tool", () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-11-24T12:00:00Z'));
+    try {
+      const { app } = loadModule();
+      app.setChatViewMode('s1', 'chat');
+      app.onChatViewActiveSession('s1');
+      app.sessions.set('s1', { id: 's1', mode: 'claude', status: 'busy', workingDir: '/work' });
+      const a = app as unknown as {
+        onChatViewTurnEvent: (id: string, idle: boolean) => void;
+        _onChatViewToolStart: (d: Record<string, string>) => void;
+        _chatView: { statusText: HTMLElement };
+      };
+      a.onChatViewTurnEvent('s1', false);
+      a._onChatViewToolStart({ sessionId: 's1', toolName: 'Read', detail: '/work/src/session.ts' });
+      expect(a._chatView.statusText.textContent).toBe('Reading src/session.ts · 0s');
+
+      // The turn ends with no tool end for the Read, and a new turn starts.
+      app.sessions.set('s1', { id: 's1', mode: 'claude', status: 'idle', workingDir: '/work' });
+      a.onChatViewTurnEvent('s1', true);
+      app.sessions.set('s1', { id: 's1', mode: 'claude', status: 'busy', workingDir: '/work' });
+      a.onChatViewTurnEvent('s1', false);
+      expect(a._chatView.statusText.textContent?.startsWith('Working')).toBe(true);
+      expect(a._chatView.statusText.textContent).not.toContain('Reading');
+      app.setChatViewMode('s1', 'terminal');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('finds the compaction line on a tall terminal whose content does not fill the screen', () => {
+    const { app } = loadModule();
+    // 60 rows: the conversation and Claude's working line, rule and message box at rows 12-15,
+    // then 44 blank rows below them.
+    const rows: string[] = Array.from({ length: 60 }, () => '');
+    rows[0] = '● Reading the logs.';
+    rows[12] = '✻ Compacting conversation… (3s)';
+    rows[13] = '────────────────────────────────';
+    rows[14] = '❯ ';
+    rows[15] = '────────────────────────────────';
+    (app as unknown as { terminal: unknown }).terminal = {
+      focus: vi.fn(),
+      buffer: {
+        active: {
+          length: rows.length,
+          getLine: (y: number) => ({ translateToString: () => rows[y] }),
+        },
+      },
+    };
+    expect((app as unknown as { _chatViewCompacting: () => boolean })._chatViewCompacting()).toBe(true);
+  });
+
+  it('says what still runs in the background between turns, without a running time', () => {
+    const { win, app } = loadModule();
+    app.setChatViewMode('s1', 'chat');
+    app.onChatViewActiveSession('s1');
+    const status = app._chatView.root.querySelector('.chat-view-status') as HTMLElement;
+    expect(status.hidden).toBe(true);
+
+    app.sessions.get('s1')!.watching = '1 shell';
+    app.onChatViewActiveSession('s1');
+    expect(status.hidden).toBe(false);
+    expect(status.classList.contains('chat-view-status--background')).toBe(true);
+    expect(status.querySelector('.chat-view-status-text')!.textContent).toBe('1 shell still running');
+    // The count comes from the CLI's screen, so only the words after it go through the translator.
+    const w = win as unknown as { CodemanI18n?: unknown };
+    w.CodemanI18n = { t: (text: string) => (text === 'still running' ? 'X' : text) };
+    try {
+      app.onChatViewActiveSession('s1');
+      expect(status.querySelector('.chat-view-status-text')!.textContent).toBe('1 shell X');
+    } finally {
+      delete w.CodemanI18n;
+    }
+
+    // A new turn takes the line back; the background wording goes once the work ends.
+    app.sessions.get('s1')!.status = 'busy';
+    app.onChatViewActiveSession('s1');
+    expect(status.classList.contains('chat-view-status--background')).toBe(false);
+    app.sessions.get('s1')!.status = 'idle';
+    app.sessions.get('s1')!.watching = null;
+    app.onChatViewActiveSession('s1');
+    expect(status.hidden).toBe(true);
+  });
+
   it('counts a turn already running when the page loaded from the last Enter, not from the page load', () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date('2026-11-24T12:00:00Z'));
-    const { app } = loadModule();
-    app.sessions.set('s1', {
-      id: 's1',
-      mode: 'claude',
-      status: 'busy',
-      workingDir: '/work',
-      lastSubmitAt: Date.now() - 73_000,
-    });
-    app.setChatViewMode('s1', 'chat');
-    const a = app as unknown as {
-      onChatViewTurnEvent: (id: string, idle: boolean) => void;
-      _chatView: { statusText: HTMLElement };
-    };
-    // A working event for a session this page never saw idle says nothing about the turn's start.
-    a.onChatViewTurnEvent('s1', false);
-    app.onChatViewActiveSession('s1');
-    expect(a._chatView.statusText.textContent).toBe('Working · 1m 13s');
-    // Stop the status line's ticking before the real clock comes back.
-    app.setChatViewMode('s1', 'terminal');
-    vi.useRealTimers();
+    try {
+      const { app } = loadModule();
+      app.sessions.set('s1', {
+        id: 's1',
+        mode: 'claude',
+        status: 'busy',
+        workingDir: '/work',
+        lastSubmitAt: Date.now() - 73_000,
+      });
+      app.setChatViewMode('s1', 'chat');
+      const a = app as unknown as {
+        onChatViewTurnEvent: (id: string, idle: boolean) => void;
+        _chatView: { statusText: HTMLElement };
+      };
+      // A working event for a session this page never saw idle says nothing about the turn's start.
+      a.onChatViewTurnEvent('s1', false);
+      app.onChatViewActiveSession('s1');
+      expect(a._chatView.statusText.textContent).toBe('Working · 1m 13s');
+      // Stop the status line's ticking before the real clock comes back.
+      app.setChatViewMode('s1', 'terminal');
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('counts a turn this page saw start from its session:working event', () => {
@@ -1851,6 +2139,355 @@ describe('chat view module', () => {
     expect(app._uploadAndInsertImages).toHaveBeenCalledTimes(1);
   });
 
+  it('reads the composer when Chat starts showing a session, and shows the unsent text it holds', async () => {
+    const { app } = loadModule({ composer: () => ({ read: true, composerDraft: '/pr-review <b>120</b>' }) });
+    app.sessions.get('s1')!.pid = 4242;
+    app.setChatViewMode('s1', 'chat');
+    app.onChatViewActiveSession('s1');
+    await settle();
+    const reads = app._apiJson.mock.calls.filter(([path]) => String(path).endsWith('/composer-read'));
+    expect(reads).toEqual([['/api/sessions/s1/composer-read', { method: 'POST' }]]);
+    expect(app._chatView.draft.hidden).toBe(false);
+    // The text is the caller's: it is shown as text, never as markup.
+    expect(app._chatView.draftText.textContent).toBe('/pr-review <b>120</b>');
+    expect(app._chatView.draftText.querySelector('b')).toBeNull();
+    expect(app.sessions.get('s1')!.composerDraft).toBe('/pr-review <b>120</b>');
+
+    // A session:updated that carries no draft any more hides the notice.
+    delete app.sessions.get('s1')!.composerDraft;
+    app.onChatViewActiveSession('s1');
+    expect(app._chatView.draft.hidden).toBe(true);
+    app.setChatViewMode('s1', 'terminal');
+  });
+
+  it('sends nothing while unsent text sits in the composer, and keeps the message box text', async () => {
+    const { win, app } = loadModule();
+    app.sessions.get('s1')!.pid = 4242;
+    app.sessions.get('s1')!.composerDraft = 'half a thought';
+    app.setChatViewMode('s1', 'chat');
+    app.onChatViewActiveSession('s1');
+    const input = app._chatView.input;
+    input.value = 'a new prompt';
+    input.dispatchEvent(new win.Event('input'));
+    expect(app._chatView.sendBtn.disabled).toBe(true);
+
+    await app._chatViewSend();
+    expect(app._api).not.toHaveBeenCalled();
+    expect(input.value).toBe('a new prompt');
+    expect(app.showToast).toHaveBeenCalledWith(
+      "Send or clear the unsent text in the terminal's input box first.",
+      'warning'
+    );
+
+    delete app.sessions.get('s1')!.composerDraft;
+    app.onChatViewActiveSession('s1');
+    expect(app._chatView.sendBtn.disabled).toBe(false);
+    app.setChatViewMode('s1', 'terminal');
+  });
+
+  it('clears the unsent text through the server, is off during a turn, and says why a clear was refused', async () => {
+    const { app } = loadModule();
+    const session = app.sessions.get('s1')!;
+    session.pid = 4242;
+    session.composerDraft = '[Pasted text #2 +4 lines]';
+    app.setChatViewMode('s1', 'chat');
+    app.onChatViewActiveSession('s1');
+    const clear = app._chatView.draftClear;
+    expect(app._chatView.draft.hidden).toBe(false);
+    expect(clear.textContent).toBe('Clear');
+    expect(clear.disabled).toBe(false);
+
+    // A turn runs: Ctrl+C would stop it, so the button is off.
+    session.status = 'busy';
+    app._chatViewRenderStatus();
+    expect(clear.disabled).toBe(true);
+    session.status = 'idle';
+    app._chatViewRenderStatus();
+    expect(clear.disabled).toBe(false);
+
+    clear.click();
+    await settle();
+    expect(app._api).toHaveBeenCalledWith('/api/sessions/s1/composer-clear', { method: 'POST' });
+    expect(session.composerDraft).toBeUndefined();
+    expect(app._chatView.draft.hidden).toBe(true);
+    expect(clear.disabled).toBe(false);
+
+    // A refusal leaves the notice as it was and says why.
+    session.composerDraft = 'half a thought';
+    app.onChatViewActiveSession('s1');
+    app._api.mockResolvedValueOnce({
+      ok: false,
+      status: 409,
+      json: async () => ({ success: false, errorCode: 'CONFLICT', error: 'A dialog covers the input box' }),
+    });
+    await app._chatViewClearDraft();
+    expect(session.composerDraft).toBe('half a thought');
+    expect(app._chatView.draft.hidden).toBe(false);
+    expect(app.showToast).toHaveBeenCalledWith(
+      'A dialog covers the input box. Open the terminal to answer it.',
+      'warning'
+    );
+    app.setChatViewMode('s1', 'terminal');
+  });
+
+  it('hides the unsent text while a dialog covers the composer, and has none for a pane without an agent', () => {
+    const { app } = loadModule();
+    const session = app.sessions.get('s1')!;
+    session.pid = 4242;
+    session.composerDraft = 'half a thought';
+    app.setChatViewMode('s1', 'chat');
+    app.onChatViewActiveSession('s1');
+    expect(app._chatView.draft.hidden).toBe(false);
+
+    // A question arrives: its notice says what the terminal waits for, and the text stays under it.
+    app.pendingHooks.set('s1', new Set(['permission_prompt']));
+    app.onChatViewHooksChanged('s1');
+    expect(app._chatView.dialog.hidden).toBe(false);
+    expect(app._chatView.draft.hidden).toBe(true);
+    app.pendingHooks.set('s1', new Set());
+    app.onChatViewHooksChanged('s1');
+    expect(app._chatView.draft.hidden).toBe(false);
+
+    // An exited agent has no composer, so its last draft neither shows nor holds Send back.
+    session.paneExit = { status: 0 };
+    app.onChatViewActiveSession('s1');
+    expect(app._chatView.draft.hidden).toBe(true);
+    delete session.paneExit;
+    delete session.pid;
+    app.onChatViewActiveSession('s1');
+    expect(app._chatView.draft.hidden).toBe(true);
+    app.setChatViewMode('s1', 'terminal');
+  });
+
+  it('keeps reading the screen after a failed read while the waiting notice shows', async () => {
+    vi.useFakeTimers();
+    try {
+      let answer: Record<string, unknown> | null = { read: true, composerOnScreen: false };
+      const { app } = loadModule({ composer: () => answer });
+      app.sessions.get('s1')!.pid = 4242;
+      // A session that took a prompt has drawn its composer, so a screen without one is a dialog.
+      app.sessions.get('s1')!.lastSubmitAt = 1;
+      app.setChatViewMode('s1', 'chat');
+      app.onChatViewActiveSession('s1');
+      await vi.advanceTimersByTimeAsync(0);
+      expect(app._chatView.dialog.hidden).toBe(false);
+
+      // The network drops one request: the notice stays, and the next poll still runs.
+      answer = null;
+      await vi.advanceTimersByTimeAsync(3000);
+      expect(app._chatView.dialog.hidden).toBe(false);
+      answer = { read: true, composerOnScreen: true };
+      await vi.advanceTimersByTimeAsync(3000);
+      expect(app._chatView.dialog.hidden).toBe(true);
+      app.setChatViewMode('s1', 'terminal');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('reads the screen again when the read on showing a session was skipped', async () => {
+    vi.useFakeTimers();
+    try {
+      const answers: Record<string, unknown>[] = [{ read: false }, { read: true, composerOnScreen: false }];
+      const { app } = loadModule({ composer: () => answers.shift() ?? { read: true, composerOnScreen: false } });
+      app.sessions.get('s1')!.pid = 4242;
+      app.sessions.get('s1')!.lastSubmitAt = 1;
+      app.setChatViewMode('s1', 'chat');
+      app.onChatViewActiveSession('s1');
+      await vi.advanceTimersByTimeAsync(0);
+      expect(app._chatView.dialog.hidden).toBe(true);
+      await vi.advanceTimersByTimeAsync(2500);
+      expect(app._chatView.dialog.hidden).toBe(false);
+      app.setChatViewMode('s1', 'terminal');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('reads the screen twice after a slash command, so a dialog that paints late is found', async () => {
+    vi.useFakeTimers();
+    try {
+      const answers: Record<string, unknown>[] = [
+        { read: true, composerOnScreen: true },
+        { read: true, composerOnScreen: true },
+        { read: true, composerOnScreen: false },
+      ];
+      const { app } = loadModule({ composer: () => answers.shift() ?? { read: true, composerOnScreen: false } });
+      app.sessions.get('s1')!.pid = 4242;
+      app.setChatViewMode('s1', 'chat');
+      app.onChatViewActiveSession('s1');
+      await vi.advanceTimersByTimeAsync(0);
+
+      app._chatView.input.value = '/add-dir /home/u/other-project';
+      await app._chatViewSend();
+      await vi.advanceTimersByTimeAsync(1500);
+      expect(app._chatView.dialog.hidden).toBe(true);
+      await vi.advanceTimersByTimeAsync(2500);
+      expect(app._chatView.dialog.hidden).toBe(false);
+      app.setChatViewMode('s1', 'terminal');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('shows the waiting notice when a slash command left a dialog in the composer place', async () => {
+    vi.useFakeTimers();
+    try {
+      let answer: Record<string, unknown> = { read: true, composerOnScreen: true };
+      const { win, app } = loadModule({ composer: () => answer });
+      app.sessions.get('s1')!.pid = 4242;
+      app.setChatViewMode('s1', 'chat');
+      app.onChatViewActiveSession('s1');
+      await vi.advanceTimersByTimeAsync(0);
+      expect(app._chatView.dialog.hidden).toBe(true);
+      const composerReads = () =>
+        app._apiJson.mock.calls.filter(([path]) => String(path).endsWith('/composer-read')).length;
+      expect(composerReads()).toBe(1);
+
+      // `/add-dir <folder>` asks whether to trust the folder, in the composer's place, with no hook.
+      answer = { read: true, composerOnScreen: false };
+      app._chatView.input.value = '/add-dir /home/u/other-project';
+      await app._chatViewSend();
+      await vi.advanceTimersByTimeAsync(1500);
+      expect(composerReads()).toBe(2);
+      expect(app._chatView.dialog.hidden).toBe(false);
+
+      // Send is refused while it waits, and the text is kept.
+      const input = app._chatView.input;
+      input.value = 'hello';
+      input.dispatchEvent(new win.Event('input'));
+      expect(app._chatView.sendBtn.disabled).toBe(true);
+      app._api.mockClear();
+      await app._chatViewSend();
+      expect(app._api).not.toHaveBeenCalled();
+      expect(input.value).toBe('hello');
+
+      // The notice keeps reading the screen, and goes once the dialog is answered.
+      await vi.advanceTimersByTimeAsync(3000);
+      expect(composerReads()).toBe(3);
+      expect(app._chatView.dialog.hidden).toBe(false);
+      answer = { read: true, composerOnScreen: true };
+      await vi.advanceTimersByTimeAsync(3000);
+      expect(app._chatView.dialog.hidden).toBe(true);
+      expect(app._chatView.sendBtn.disabled).toBe(false);
+      // No dialog, no more reads.
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(composerReads()).toBe(4);
+      app.setChatViewMode('s1', 'terminal');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('tries the screen read once more when the server skipped it, and never for an ordinary prompt', async () => {
+    vi.useFakeTimers();
+    try {
+      const answers: Record<string, unknown>[] = [
+        { read: true, composerOnScreen: true },
+        { read: false },
+        { read: true, composerOnScreen: false },
+      ];
+      const { app } = loadModule({ composer: () => answers.shift() ?? { read: true, composerOnScreen: true } });
+      app.sessions.get('s1')!.pid = 4242;
+      app.setChatViewMode('s1', 'chat');
+      app.onChatViewActiveSession('s1');
+      await vi.advanceTimersByTimeAsync(0);
+      const composerReads = () =>
+        app._apiJson.mock.calls.filter(([path]) => String(path).endsWith('/composer-read')).length;
+
+      app._chatView.input.value = 'just a prompt';
+      await app._chatViewSend();
+      await vi.advanceTimersByTimeAsync(5000);
+      expect(composerReads()).toBe(1);
+
+      app._chatView.input.value = '/model opus';
+      await app._chatViewSend();
+      await vi.advanceTimersByTimeAsync(1500);
+      expect(composerReads()).toBe(2);
+      expect(app._chatView.dialog.hidden).toBe(true);
+      await vi.advanceTimersByTimeAsync(2500);
+      expect(composerReads()).toBe(3);
+      expect(app._chatView.dialog.hidden).toBe(false);
+      app.setChatViewMode('s1', 'terminal');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('reads no dialog into a pane whose agent has exited or never started', async () => {
+    const { app } = loadModule({ composer: () => ({ read: true, composerOnScreen: false }) });
+    app.setChatViewMode('s1', 'chat');
+    app.onChatViewActiveSession('s1');
+    await settle();
+    expect(app._chatView.dialog.hidden).toBe(true);
+
+    app.sessions.get('s1')!.pid = 4242;
+    app.sessions.get('s1')!.paneExit = { status: 0 };
+    await (app as unknown as { _chatViewReadComposer: (id: string) => Promise<unknown> })._chatViewReadComposer('s1');
+    expect(app._chatView.dialog.hidden).toBe(true);
+
+    delete app.sessions.get('s1')!.paneExit;
+    app.sessions.get('s1')!.lastSubmitAt = 1;
+    await (app as unknown as { _chatViewReadComposer: (id: string) => Promise<unknown> })._chatViewReadComposer('s1');
+    expect(app._chatView.dialog.hidden).toBe(false);
+    app.setChatViewMode('s1', 'terminal');
+  });
+
+  it('reads no dialog into a pane still starting, and reads until its composer shows', async () => {
+    vi.useFakeTimers();
+    try {
+      // Claude Code paints its composer a second or two after the pane starts.
+      const answers: Record<string, unknown>[] = [
+        { read: true, composerOnScreen: false },
+        { read: true, composerOnScreen: true },
+      ];
+      const { app } = loadModule({ composer: () => answers.shift() ?? { read: true, composerOnScreen: false } });
+      app.sessions.get('s1')!.pid = 4242;
+      app.setChatViewMode('s1', 'chat');
+      app.onChatViewActiveSession('s1');
+      const composerReads = () =>
+        app._apiJson.mock.calls.filter(([path]) => String(path).endsWith('/composer-read')).length;
+      await vi.advanceTimersByTimeAsync(0);
+      expect(composerReads()).toBe(1);
+      expect(app._chatView.dialog.hidden).toBe(true);
+
+      // The page keeps reading until the composer shows, and then stops.
+      await vi.advanceTimersByTimeAsync(3000);
+      expect(composerReads()).toBe(2);
+      expect(app._chatView.dialog.hidden).toBe(true);
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(composerReads()).toBe(2);
+
+      // From then on, a screen without the composer is a dialog.
+      const readNow = (app as unknown as { _chatViewReadComposer: (id: string) => Promise<unknown> })
+        ._chatViewReadComposer;
+      await readNow.call(app, 's1');
+      expect(app._chatView.dialog.hidden).toBe(false);
+
+      // A new agent in the pane (a respawn) starts over, though the session took a prompt before.
+      app.sessions.get('s1')!.pid = 5151;
+      app.sessions.get('s1')!.lastSubmitAt = 1;
+      await readNow.call(app, 's1');
+      expect(app._chatView.dialog.hidden).toBe(true);
+      app.setChatViewMode('s1', 'terminal');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('opens the terminal from the unsent-text notice', () => {
+    const { app } = loadModule();
+    app.sessions.get('s1')!.pid = 4242;
+    app.sessions.get('s1')!.composerDraft = 'half a thought';
+    app.setChatViewMode('s1', 'chat');
+    app.onChatViewActiveSession('s1');
+    // Open terminal and Clear, and no button that presses Enter (a `/` menu may be open).
+    const buttons = app._chatView.draft.querySelectorAll('button');
+    expect([...buttons].map((b) => b.textContent)).toEqual(['Open terminal', 'Clear']);
+    (buttons[0] as HTMLButtonElement).click();
+    expect(app.chatViewModeFor('s1')).toBe('terminal');
+  });
+
   it('shows the waiting notice while a permission prompt or question is pending', () => {
     const { app } = loadModule();
     app.setChatViewMode('s1', 'chat');
@@ -1910,19 +2547,22 @@ describe('chat view module', () => {
     vi.useFakeTimers();
     try {
       const { app } = loadModule();
+      // The composer read that a switch to Chat also makes is not a conversation read.
+      const conversationReads = (a: ChatApp) =>
+        a._apiJson.mock.calls.filter(([path]) => !String(path).endsWith('/composer-read')).length;
       const first = deferredRead();
       app._apiJson.mockImplementationOnce(() => first.promise);
       app.setChatViewMode('s1', 'chat');
-      expect(app._apiJson).toHaveBeenCalledTimes(1);
+      expect(conversationReads(app)).toBe(1);
 
       // The update's debounced read finds the first one still in flight.
       app._onChatViewTranscriptUpdate({ sessionId: 's1' });
       await vi.advanceTimersByTimeAsync(300);
-      expect(app._apiJson).toHaveBeenCalledTimes(1);
+      expect(conversationReads(app)).toBe(1);
 
       first.resolve({ messages: [{ role: 'user', text: 'Hi', turn: 1 }] });
       await vi.advanceTimersByTimeAsync(300);
-      expect(app._apiJson).toHaveBeenCalledTimes(2);
+      expect(conversationReads(app)).toBe(2);
       app.setChatViewMode('s1', 'terminal');
     } finally {
       vi.useRealTimers();
@@ -2394,6 +3034,41 @@ describe('chat view slash commands that do more than send', () => {
   });
 });
 
+describe('chat view suggested prompt', () => {
+  it('shows the suggestion as the placeholder, fills it on Tab, and never sends it on its own', async () => {
+    const { app, win } = loadModule();
+    app.sessions.get('s1')!.promptSuggestion = 'commit and push it';
+    app.setChatViewMode('s1', 'chat');
+    app.onChatViewActiveSession('s1');
+    const input = app._chatView.input;
+    expect(input.placeholder).toBe('commit and push it');
+
+    const key = (k: string) => {
+      const ev = new win.KeyboardEvent('keydown', { key: k, bubbles: true, cancelable: true });
+      input.dispatchEvent(ev);
+      return ev;
+    };
+    key('Enter');
+    await settle();
+    expect(app._api).not.toHaveBeenCalled();
+
+    expect(key('Tab').defaultPrevented).toBe(true);
+    expect(input.value).toBe('commit and push it');
+
+    // With text in the box, Tab is left to the browser.
+    expect(key('Tab').defaultPrevented).toBe(false);
+
+    key('Enter');
+    await settle();
+    expect(app._api).toHaveBeenCalledWith(
+      '/api/sessions/s1/input',
+      expect.objectContaining({ body: expect.objectContaining({ input: 'commit and push it\r' }) })
+    );
+    // Sent: the suggestion is gone from the box at once.
+    expect(input.placeholder).toBe('Message Claude (Enter to send, Shift+Enter for a new line)');
+  });
+});
+
 describe('chat view wiring', () => {
   it("swallows the toggle chord in the xterm key handler and in Pane B's", () => {
     const terminalUi = read('terminal-ui.js');
@@ -2462,6 +3137,19 @@ describe('chat view wiring', () => {
     );
   });
 
+  it('routes transcript:tool_start and transcript:tool_end to the chat view', () => {
+    const app = read('app.js');
+    const chatView = read('chat-view.js');
+    expect(app).toContain("[SSE_EVENTS.TRANSCRIPT_TOOL_START, '_onChatViewToolStart']");
+    expect(chatView).toContain('_onChatViewToolStart(');
+    // One handler per event in the map: a tool end reaches the Edit history panel and the chat view.
+    expect(app).toContain("[SSE_EVENTS.TRANSCRIPT_TOOL_END, '_onTranscriptToolEnd']");
+    expect(app).toMatch(
+      /\n {2}_onTranscriptToolEnd\(data\) \{\s*this\._onEditHistoryTranscriptEvent\(data\);\s*this\._onChatViewToolEnd\?\.\(data\);\s*\}/
+    );
+    expect(chatView).toContain('_onChatViewToolEnd(data) {');
+  });
+
   it('passes the keep-alive flag of session:working and session:idle to the chat view', () => {
     const app = read('app.js');
     expect(app).toContain('this.onChatViewTurnEvent?.(data.id, true, data.keepAlive);');
@@ -2482,13 +3170,15 @@ describe('chat view wiring', () => {
     expect(css).toMatch(/\.terminal-pane-a-header ~ \.chat-view-toggle \{\s*top: 36px;\s*\}/);
   });
 
-  it("keeps the status line's row in the layout while it is hidden", () => {
+  it("keeps the status line's two rows in the layout while it is hidden or blank", () => {
     // A status line that came and went, or wrapped, moved the whole conversation above it.
     const css = read('styles.css');
     expect(css).toMatch(/\n\.chat-view-status\[hidden\] \{\s*visibility: hidden;\s*\}/);
     // Nobody sees the hidden dot, so it does not pulse.
     expect(css).toMatch(/\n\.chat-view-status\[hidden\] \.chat-view-status-dot \{\s*animation: none;\s*\}/);
+    expect(css).toMatch(/\n\.chat-view-status-sub\[hidden\] \{\s*display: block;\s*visibility: hidden;\s*\}/);
     expect(css).toMatch(/\n\.chat-view-status-text \{[^}]*white-space: nowrap;[^}]*\}/);
+    expect(css).toMatch(/\n\.chat-view-status-sub \{[^}]*white-space: nowrap;[^}]*\}/);
     expect(css).not.toMatch(/\.chat-view-status\[hidden\],/);
 
     // A row with no text would have no height, so a blank row holds a no-break space.
@@ -2496,7 +3186,12 @@ describe('chat view wiring', () => {
     app.setChatViewMode('s1', 'chat');
     app.onChatViewActiveSession('s1');
     const text = app._chatView.root.querySelector('.chat-view-status-text') as HTMLElement;
+    const sub = app._chatView.root.querySelector('.chat-view-status-sub') as HTMLElement;
     expect(text.textContent).toBe('\u00a0');
+    expect(sub.textContent).toBe('\u00a0');
+    app.sessions.get('s1')!.watching = '1 shell';
+    app.onChatViewActiveSession('s1');
+    expect(sub.textContent).toBe('\u00a0');
   });
 
   it('centres the empty notice over the Response Viewer paragraph margin', () => {

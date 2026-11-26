@@ -7,6 +7,7 @@ import type { Session } from '../../session.js';
 import type { SessionState } from '../../types.js';
 import type { TabLayout } from '../../tab-layout.js';
 import type { SessionPlacementHint } from '../../tab-layout-service.js';
+import type { ComposerClearOutcome } from '../prompt-suggestion-reader.js';
 
 export interface SessionPort {
   readonly sessions: ReadonlyMap<string, Session>;
@@ -15,6 +16,17 @@ export interface SessionPort {
    * session routes register, so other server code reads the same per-CLI transcript the viewer does.
    */
   lastResponseFor?: (session: Session, context?: string) => Promise<{ text: string; timestamp?: string }>;
+  /**
+   * Read the session's composer once, now (`PromptSuggestionReader.readNow`), and publish its
+   * unsent draft and suggestion on the session. Says whether the composer was on screen, or null
+   * when the read was skipped or failed.
+   */
+  readComposer?: (sessionId: string) => { composerOnScreen: boolean } | null;
+  /**
+   * Clear the text typed in the session's composer with one Ctrl+C, after a fresh read shows
+   * some in an idle session (`PromptSuggestionReader.clearDraft`). Says what it did.
+   */
+  clearComposer?: (sessionId: string) => ComposerClearOutcome;
   /**
    * Register a created session with the owner's tab layout. `placement.tabGroupId`
    * puts it at the end of that group in the same layout write (ignored when the

@@ -623,6 +623,13 @@ output, so a client can draw it without Claude's name. A command that printed no
 has no output message. Shell output never becomes the read's last response `text`, and it
 is never part of the `context=turn` read.
 
+A compaction reads as a `response` message with `compaction` set to `manual`, `auto`
+or `idle`, at the place in the conversation where it happened. Its text is Claude
+Code's own notice: "Conversation compacted", or for `idle` the notice Claude Code
+writes after a compaction it ran while the session waited. Claude wrote none of that
+text, so a client can draw it as a divider, and a compaction never becomes the read's
+last response `text`. A compaction is never part of the `context=turn` read either.
+
 A full read of a Claude transcript also starts a transcript watcher when none runs for
 the session. A watcher normally starts at the session's first hook or statusline report,
 so a session picked up after a server restart has none until one of those arrives. The
@@ -667,6 +674,51 @@ does, after a bounded probe of its path. Descriptions are text from files somebo
 wrote, so render them as text.
 A session whose CLI does not write a Claude-format transcript (`capabilities.transcript`
 other than `claude-jsonl`) gets an empty list. So do remote SSH and adopted sessions.
+
+### `POST /api/v1/sessions/:id/composer-read`
+
+The chat view calls this route when it starts showing a session. The server reads the
+session's composer off the pane at once, whether the session is busy or idle, and answers
+with what it found:
+
+```json
+{ "success": true, "data": { "read": true, "composerOnScreen": true, "composerDraft": "/pr-review 120" } }
+```
+
+`composerDraft` and `promptSuggestion` are the session-state fields described under
+[Chat view state](#chat-view-state-promptsuggestion-composerdraft), as they stand after the
+read, and each is absent when there is none. `read` is false when the server skipped the
+read. It skips one that follows the last read of that session by less than two seconds,
+one for a session whose CLI writes no Claude-format transcript or names no composer glyph,
+and one for a remote or adopted session. A read that ran also carries `composerOnScreen`,
+which is false when the screen shows no composer at all. Claude Code then shows a dialog or a
+picker in its place, such as the trust question `/add-dir` asks about a new folder, and no
+hook reports that dialog. The chat view also calls this route after it sends a slash command.
+A change also reaches every client through `session:updated`. The body is empty.
+
+### `POST /api/v1/sessions/:id/composer-clear`
+
+The chat view's **Clear** button calls this route to throw away text typed but not sent in
+the session's composer. The server reads the composer off the pane at once and presses
+Ctrl+C in the pane once, which makes Claude Code empty the composer:
+
+```json
+{ "success": true, "data": { "cleared": true } }
+```
+
+`cleared` is false when the composer held no text, and then nothing is pressed. The same
+key stops a running turn, and on an empty composer it arms Claude Code's exit, so the server
+presses it only after the read shows text in the composer of an idle session. It refuses in
+these cases:
+
+- `SESSION_BUSY` (409): a turn is running.
+- `CONFLICT` (409): a dialog or picker takes the composer's place.
+- `RATE_LIMITED` (429): the composer was cleared less than eight seconds ago.
+- `OPERATION_FAILED` (422): the pane could not be read, or the session is not one the
+  composer reads cover (see `composer-read`).
+
+The composer is read again shortly after, and the result reaches every client through
+`session:updated`. The body is empty.
 
 ## Experimental bounded agent inspection and guarded input
 
@@ -1272,6 +1324,31 @@ or 1000000 with extended context), absent until a report carries it and dropped,
 is stored as the window, and Session Options stops its two inputs there. The thresholds
 themselves are compared with the report's `context_window.total_input_tokens`, cache reads
 included, and with the session's token counter for a launch without the exporter.
+
+## Chat view state (`promptSuggestion`, `composerDraft`)
+
+Two more optional fields of session state (`GET /api/v1/sessions`, `session:updated`)
+feed the chat view. It is written to `state.json` with the rest of the session state but
+never read back, and it is untrusted display text that a client must render as text.
+
+`promptSuggestion` is the next prompt Claude Code suggests in its empty composer. Claude
+Code draws it faint and writes it nowhere else, so the server reads it off the pane at
+about 1.5, 4 and 10 seconds after each turn ends. It reads only a Claude session that is
+neither remote nor adopted, and only while at least one client holds an SSE connection.
+The field is absent when there is none. Every submit clears it, including a command
+such as `/clear` that starts no turn, and so does a read that finds text typed into the
+composer. It changes through `session:updated`. A client should never send it without
+the user.
+
+`composerDraft` is text typed into Claude Code's composer but not sent, at most 1,000
+characters on one line. A prompt can strand there when Claude Code ignored the Enter that
+came with it, or when someone typed in the terminal and left. The transcript never holds
+it, so the server reads it off the pane with the same reads as `promptSuggestion`, and on
+request through `POST /api/v1/sessions/:id/composer-read`. The field is absent when the
+composer is empty. A turn starting clears it, and so does every submit. A read that finds
+no composer on screen, because a dialog took its place, leaves the field as it was: the
+text still sits under the dialog. A text that stays
+because Claude Code ignored the Enter comes back at the next read.
 
 ## Placing a new session in a tab group (`tabGroupId`)
 
@@ -2034,12 +2111,26 @@ the stable contract — event names are not renamed without a major bump. An
 optional `?sessions=<id,...>` filter suppresses only the high-volume terminal
 stream; lifecycle/metadata events are delivered to all clients regardless.
 
-### `transcript:update` (the chat view's re-read)
+### Events the chat view reads
 
-The server broadcasts `transcript:update` (`{ sessionId, timestamp }`) for a session whose
-transcript watcher runs, whenever new lines arrive in its transcript. It throttles the event
-to one per 750 ms per session. The first update after a quiet spell goes out at once, and a
-burst after it collapses into one trailing event.
+The server broadcasts these for a session whose transcript watcher runs:
+
+- `transcript:update` (`{ sessionId, timestamp }`) says new lines arrived in the
+  session's transcript. The server throttles it to one per 750 ms per session. The first
+  update after a quiet spell goes out at once, and a burst after it collapses into one
+  trailing event.
+- `transcript:tool_start` (`{ sessionId, toolName, detail?, command?, timestamp }`) says
+  a tool call began. `detail` names what the call works on, such as the file, the
+  command or the search pattern, and is absent when the input names nothing worth
+  showing. `command` is present only for a Bash call that also has a description, which
+  is then the `detail`. Each is one line. A longer value is cut at 160 characters and
+  ends with an ellipsis, so it is at most 161 characters long. The agent wrote both, so
+  render them as text.
+- `transcript:tool_end` (`{ sessionId, toolName, isError, timestamp }`) says a tool call
+  finished. The chat view then stops naming that tool.
+
+The chat view also re-reads the conversation on `session:working` and `session:idle`, and
+takes `promptSuggestion` and `composerDraft` from `session:updated`.
 
 ### `sse:heartbeat` (liveness)
 
