@@ -3274,8 +3274,11 @@ export function registerSessionRoutes(
         return {
           text: parsed.text,
           timestamp: parsed.timestamp,
-          // A `!` command's output is no answer of Claude's, so a turn holding only that is unanswered.
-          messages: selectLastAnsweredTurn(parsed.messages.filter((message) => !message.shellOutput)),
+          // A `!` command's output and a compaction are no answer of Claude's, so a turn holding
+          // only those is unanswered.
+          messages: selectLastAnsweredTurn(
+            parsed.messages.filter((message) => !message.shellOutput && !message.compaction)
+          ),
         };
       }
       return wantsMessages
@@ -3300,6 +3303,30 @@ export function registerSessionRoutes(
     // The same reader as lastResponseFor(), so a `/` parses only what was appended since.
     return (await claudeTranscripts.read(path).catch(() => null))?.skills ?? [];
   }
+
+  /**
+   * Read the composer of a session the chat view shows, once, now, and answer what it holds: text
+   * typed but not sent (`composerDraft`) and the faint suggestion (`promptSuggestion`). The same
+   * values reach every page as `session:updated`. The read is a synchronous screen capture, so
+   * the reader spaces a session's reads at least two seconds apart (`read: false` for a skipped
+   * one, which answers with the last values). Only a local Claude pane is read.
+   */
+  app.post('/api/sessions/:id/composer-read', async (req) => {
+    const { id } = req.params as { id: string };
+    const session = findSessionOrFail(ctx, id, req);
+    const result = ctx.readComposer?.(session.id) ?? null;
+    return {
+      success: true,
+      data: {
+        read: result !== null,
+        // Only a read that ran can say; false means a dialog or picker holds the composer's place.
+        composerOnScreen: result?.composerOnScreen,
+        // Absent when empty, as in the session state.
+        composerDraft: session.composerDraft || undefined,
+        promptSuggestion: session.promptSuggestion || undefined,
+      },
+    };
+  });
 
   /**
    * GET /api/sessions/:id/slash-commands: what the chat view's `/` menu offers for a session

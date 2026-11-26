@@ -54,6 +54,12 @@ stays attached under the chat view, so the chat view reads that line from the
 terminal's own buffer on each tick of the status line. Only Claude's newest row above
 its message box counts, so an answer that quotes the line does not.
 
+When a compaction ends, the thread shows a line across it at the place it happened.
+Claude Code writes a boundary row to the transcript for every compaction, and the line
+reads "Conversation compacted". Claude Code can also compact while the session waits,
+before the prompt cache expires. It then writes a notice after the boundary, and the
+line shows that notice: "Compacted while idle, before the prompt cache expired".
+
 Between turns, Claude can still run work in the background, such as a background
 shell or a monitor. The server reads that off Claude's screen as the session's
 `watching` value, and the status line then says so, for example "1 shell still
@@ -76,8 +82,9 @@ returns the whole conversation as prompt and response messages, each tagged with
 its turn number. The Response Viewer's "More" button uses it today, so the chat
 view needs no new reader for its first version.
 
-That reader keeps only text. It drops tool calls, tool results and thinking blocks,
-so in phase 1 the conversation shows prompts and answers only.
+That reader keeps only text and compactions. It drops tool calls, tool results and
+thinking blocks, so in phase 1 the conversation shows prompts, answers and a line at
+each compaction.
 
 Phase 2 adds a turn's tool activity as one muted summary line, such as
 "Read 9 files · edited 2 · ran 3 commands". A busy turn makes dozens of calls, and
@@ -225,7 +232,7 @@ reach the pane unseen.
 
 ## What else the message box shows
 
-The message box also carries three things the terminal shows around Claude's
+The message box also carries four things the terminal shows around Claude's
 composer.
 
 - **A `/` menu.** Typing `/` at the start of the box opens a menu of slash commands,
@@ -253,6 +260,20 @@ composer.
   Each read is a synchronous tmux capture that blocks the server's event loop, and
   so are the reads of the submit verifier, the idle probe and keep-warm. Moving every
   one of those screen reads to an async capture is a follow-up.
+- **Unsent text in Claude's composer.** A prompt can sit typed but unsent in Claude's
+  composer. Claude Code ignores Enter for its first 30 to 50 seconds, so a prompt sent
+  with a new session can strand there, and so can text someone typed in the terminal and
+  left. The transcript never holds that text, so the chat view looked empty while the
+  terminal showed it. The same reads that find the suggestion also publish such text
+  as `composerDraft`. A session that strands its first prompt never ends a turn, so the
+  chat view also asks for one read when it starts showing a session
+  (`POST /api/sessions/:id/composer-read`). The chat view then shows the text in a notice
+  above the message box, with an **Open terminal** button. It offers no button that presses
+  Enter for the user: a half-typed `/` command has a menu open, and Enter would run the
+  command the menu highlights. While the notice shows, the message box sends nothing and
+  keeps its text. A send would paste after the unsent text, and its Enter would submit both
+  as one prompt. A dialog hides the notice, and a screen with no composer leaves the text
+  as it was, because the text still sits in the composer under the dialog.
 
 ## Dialogs and questions
 
@@ -272,7 +293,13 @@ chat view shows a notice that says "Claude is waiting for your answer in the
 terminal." and offers a button that switches to the terminal view.
 
 In phase 1, the `permission_prompt` and `elicitation_dialog` hooks raise that notice,
-and the answer cards follow in phase 2. While the notice shows, the message box sends
+and the answer cards follow in phase 2. A screen read raises it too. Some slash commands ask
+in the terminal and fire no hook: `/add-dir <folder>` asks whether to trust a folder the
+session has not used. Claude Code draws such a question in the composer's place, so after the
+chat view sends a slash command it reads the screen once
+(`POST /api/sessions/:id/composer-read`). A live pane with no composer line counts as a
+dialog. While that notice shows, the chat view reads the screen every 3 seconds and drops
+the notice once the composer is back. While the notice shows, the message box sends
 nothing and keeps its text. A send then would type into the dialog, and its Enter could
 pick the highlighted option. A session without working hooks gets neither the notice
 nor the send block: its hooks are switched off, or it is a Docker case whose hooks
@@ -332,8 +359,8 @@ is off.
    3. **Slash commands.** Add the `/` menu, draw a typed slash or `!` command as
       typed, and handle `/clear`, `/quit`, `/exit` and the picker commands.
    4. **What Claude is doing.** Name the running tool in the status line, say when
-      Claude compacts or still runs background work, and show the suggested next
-      prompt as the message box's placeholder.
+      Claude compacts or still runs background work, mark each compaction in the
+      thread, and show the suggested next prompt as the message box's placeholder.
    5. **The statusline** under the message box.
 2. **Dialogs and tool activity.** Show approval cards inline. Extend the transcript
    parser with tool messages and render each turn's calls as one expandable

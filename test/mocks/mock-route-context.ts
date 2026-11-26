@@ -73,6 +73,8 @@ export function createMockRouteContext(options?: {
       sessions.delete(id);
     }),
     getSessionStateWithRespawn: vi.fn((s: MockSession) => s.toState()),
+    // The chat view's on-demand composer read (prompt-suggestion-reader.ts); null = not read.
+    readComposer: vi.fn((_sessionId: string): { composerOnScreen: boolean } | null => null),
 
     // -- EventPort --
     broadcast: vi.fn(),
