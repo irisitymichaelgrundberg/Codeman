@@ -857,7 +857,56 @@ describe('approval routes: AskUserQuestion steps', () => {
     };
     const res = await answer(item.id, { action: 'option', option: 3, text: 'Green\nplease' });
     expect(res.statusCode).toBe(200);
-    expect(session.writeBuffer).toEqual(['3', 'Green please\r']);
+    // Ctrl+U empties the field, which keeps any text typed into it before.
+    expect(session.writeBuffer).toEqual(['3', '\x15', 'Green please\r']);
+  });
+
+  // The selection on the free-text row: the field is open and takes every key as text.
+  const FIELD_OPEN = QUESTION_ONE.replace('❯ 1. Red', '  1. Red').replace('  3. Type', '❯ 3. Type');
+
+  it('types no digit into a free-text field that is already open', async () => {
+    await postHook(harness, 'permission_prompt', {});
+    const [item] = await listApprovals(harness);
+    session.terminalBuffer = FIELD_OPEN;
+    const res = await answer(item.id, { action: 'option', option: 3, text: 'Green' });
+    expect(res.statusCode).toBe(200);
+    expect(session.writeBuffer).toEqual(['\x15', 'Green\r']);
+  });
+
+  it('leaves an open free-text field before a digit or an arrow, which it would take as text', async () => {
+    const write = session.writeViaMux.bind(session);
+    session.writeViaMux = async (text: string) => {
+      const written = await write(text);
+      if (text === '\x1b[A')
+        session.terminalBuffer = FIELD_OPEN.replace('  2. Blue', '❯ 2. Blue').replace('❯ 3.', '  3.');
+      return written;
+    };
+    for (const [payload, key] of [
+      [{ action: 'option', option: 1 }, '1'],
+      [{ action: 'next' }, '\x1b[C'],
+    ] as const) {
+      session.terminalBuffer = QUESTION_ONE;
+      await postHook(harness, 'permission_prompt', {});
+      const [item] = await listApprovals(harness);
+      session.terminalBuffer = FIELD_OPEN;
+      session.writeBuffer.length = 0;
+      expect((await answer(item.id, payload)).statusCode).toBe(200);
+      // Ctrl+U so its text does not ride along as a note, then Up off the field.
+      expect(session.writeBuffer).toEqual(['\x15', '\x1b[A', key]);
+      approvalInbox.cancelFollowUps();
+      for (const pending of approvalInbox.listPending())
+        approvalInbox.resolveForSession(pending.sessionId, 'dismissed');
+    }
+  });
+
+  it('gives the item back when the selection does not leave the free-text field', async () => {
+    await postHook(harness, 'permission_prompt', {});
+    const [item] = await listApprovals(harness);
+    session.terminalBuffer = FIELD_OPEN;
+    const res = await answer(item.id, { action: 'option', option: 1 });
+    expect(res.statusCode).toBe(409);
+    expect(session.writeBuffer).toEqual(['\x15', '\x1b[A']);
+    expect((await listApprovals(harness)).map((i) => i.id)).toEqual([item.id]);
   });
 
   it('gives the item back when the free-text field does not open, and types no text', async () => {
@@ -879,6 +928,43 @@ describe('approval routes: AskUserQuestion steps', () => {
     expect(session.writeBuffer).toEqual([]);
     expect((await answer(item.id, { action: 'option', option: 1, seen: 'Which sizes?' })).statusCode).toBe(200);
     expect(session.writeBuffer).toEqual(['1']);
+  });
+
+  it('accepts a question the client holds wrapped at other places', async () => {
+    session.terminalBuffer = QUESTION_ONE.replace('Which color?', 'Which color do you\nprefer for the logo?');
+    await postHook(harness, 'permission_prompt', {});
+    const [item] = await listApprovals(harness);
+    // The pane got wider: the screen now draws the question on one row.
+    session.terminalBuffer = QUESTION_ONE.replace('Which color?', 'Which color do you prefer for the logo?');
+    const res = await answer(item.id, {
+      action: 'option',
+      option: 1,
+      seen: 'Which color do you\nprefer for the logo?',
+    });
+    expect(res.statusCode).toBe(200);
+    expect(session.writeBuffer).toEqual(['1']);
+  });
+
+  it('opens an item again when an untabbed question stays on screen after its answer', async () => {
+    const single = QUESTION_ONE.replace('←  ☐ Color  ☐ Sizes  ✔ Submit  →', ' ☐ Color');
+    session.terminalBuffer = single;
+    await postHook(harness, 'permission_prompt', {});
+    const [first] = await listApprovals(harness);
+    expect(first.tabbed).toBeUndefined();
+    // A free-text option's digit sent alone only moves the selection to its row.
+    const write = session.writeViaMux.bind(session);
+    session.writeViaMux = async (text: string) => {
+      const written = await write(text);
+      if (text === '3')
+        session.terminalBuffer = single.replace('❯ 1. Red', '  1. Red').replace('  3. Type', '❯ 3. Type');
+      return written;
+    };
+    expect((await answer(first.id, { action: 'option', option: 3 })).statusCode).toBe(200);
+    expect(await listApprovals(harness)).toHaveLength(0);
+    await new Promise((r) => setTimeout(r, 900));
+    const [again] = await listApprovals(harness);
+    expect(again).toMatchObject({ question: 'Which color?' });
+    expect(again.id).not.toBe(first.id);
   });
 
   it('opens an item for the next step the dialog shows after an answer', async () => {

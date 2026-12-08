@@ -10,8 +10,8 @@
  *   corresponding keystrokes to the session (digit / Esc / idle-prompt text,
  *   the Right arrow to the next question of a tabbed dialog, or the free-text option's
  *   digit followed by its text). A dialog that stays on screen after the
- *   answer, such as an AskUserQuestion's next question, gets a new item
- *   (`approvalInbox.followUp`).
+ *   answer, such as an AskUserQuestion's next question or a question whose
+ *   answer only moved its selection, gets a new item (`approvalInbox.followUp`).
  * - `POST /api/approvals/:id/dismiss`: drop the item without keystrokes
  * - `POST /api/approvals/session/:sessionId/viewed`: mark the session's pending
  *   IDLE prompt as seen (tab alert spent, item still pending)
@@ -26,20 +26,29 @@ import { FastifyInstance } from 'fastify';
 import { ApiErrorCode, createErrorResponse } from '../../types.js';
 import { ApprovalAnswerSchema } from '../schemas.js';
 import { parseBody, getAuthUser, canAccessOwned, findSessionOrFail } from '../route-helpers.js';
-import { approvalInbox, freeTextFieldOpen, type ApprovalItem } from '../approval-inbox.js';
+import { approvalInbox, freeTextFieldOpen, sameQuestion, type ApprovalItem } from '../approval-inbox.js';
 import { hooksAvailableForMode, sessionHookOptions } from '../session-wait-registry.js';
 import { getCli } from '../../config/cli-registry/registry.js';
 import type { SessionPort } from '../ports/index.js';
 import { composerOnScreen } from '../../session-submit-verifier.js';
 
 /**
- * How the free-text answer waits for its field: after the option's digit, the pane is read every
- * FREE_TEXT_POLL_MS until the option holds the selection, for at most FREE_TEXT_OPEN_TIMEOUT_MS.
- * Text typed before the field opens would reach the option list, where a digit in it picks an
- * option and the Enter confirms it.
+ * How an answer waits for the free-text field to open or close: the pane is read every
+ * FREE_TEXT_POLL_MS until the selection is where the answer needs it, for at most
+ * FREE_TEXT_OPEN_TIMEOUT_MS. Text typed before the field opens would reach the option list, where
+ * a digit in it picks an option and the Enter confirms it.
  */
 const FREE_TEXT_POLL_MS = 100;
 const FREE_TEXT_OPEN_TIMEOUT_MS = 1000;
+/**
+ * Keys that take the selection off an open free-text field (measured on Claude Code 2.1.339).
+ * While the field holds the selection it takes every typed key, so a digit there becomes text
+ * instead of picking its option. Ctrl+U empties the field first, because text left in it rides
+ * along with the option picked next as a note (`Red · note: abc`). The Up arrow then moves the
+ * selection to the option above, where a digit picks again.
+ */
+const CLEAR_FIELD = '\x15';
+const UP_ARROW = '\x1b[A';
 
 type ApprovalAnswer = {
   action: 'approve' | 'deny' | 'option' | 'text' | 'next' | 'back';
@@ -104,19 +113,23 @@ function keystrokesFor(
   }
 }
 
-/** Read the pane until the free-text option `n` holds the selection, or the timeout passes. */
-async function waitForFreeTextField(capture: () => string | null, n: number): Promise<boolean> {
+/** Read the pane until the free-text option `n` is open (`open`) or closed, or the timeout passes. */
+async function waitForFreeTextField(capture: () => string | null, n: number, open = true): Promise<boolean> {
   const deadline = Date.now() + FREE_TEXT_OPEN_TIMEOUT_MS;
   for (;;) {
     await new Promise((resolve) => setTimeout(resolve, FREE_TEXT_POLL_MS));
-    let raw: string | null = null;
-    try {
-      raw = capture();
-    } catch {
-      // A capture hiccup reads as "not open yet".
-    }
-    if (freeTextFieldOpen(raw, n)) return true;
+    const raw = readPane(capture);
+    // A capture hiccup reads as "not there yet".
+    if (raw !== null && freeTextFieldOpen(raw, n) === open) return true;
     if (Date.now() >= deadline) return false;
+  }
+}
+
+function readPane(capture: () => string | null): string | null {
+  try {
+    return capture();
+  } catch {
+    return null;
   }
 }
 
@@ -184,8 +197,8 @@ export function registerApprovalRoutes(app: FastifyInstance, ctx: SessionPort): 
     }
     // The re-read above may show the dialog's next question: one answered in the terminal while
     // the client still showed the last. An answer meant for the question the client showed must
-    // not land on another.
-    if (answer.seen !== undefined && item.question !== undefined && item.question !== answer.seen) {
+    // not land on another. Wrapping does not count: a pane of another width wraps it elsewhere.
+    if (answer.seen !== undefined && item.question !== undefined && !sameQuestion(item.question, answer.seen)) {
       return createErrorResponse(ApiErrorCode.CONFLICT, 'The dialog shows another question now');
     }
 
@@ -199,29 +212,49 @@ export function registerApprovalRoutes(app: FastifyInstance, ctx: SessionPort): 
     if (!taken) {
       return createErrorResponse(ApiErrorCode.CONFLICT, 'Approval was resolved by another actor');
     }
-    const written = await session.writeViaMux(resolved.keys);
-    if (!written) {
+    const refuseInput = () => {
       approvalInbox.restore(taken);
       return createErrorResponse(ApiErrorCode.OPERATION_FAILED, 'Session is not accepting input');
+    };
+    // The free-text field may already hold the selection: the user opened it in the terminal, or
+    // an earlier free-text answer's digit went out alone. It then takes every key as text.
+    const field = taken.options?.find((o) => o.input);
+    const fieldOpen = !!capture && !!field && freeTextFieldOpen(readPane(capture), field.n);
+    if (resolved.then) {
+      // A digit typed into the open field would become text, so it goes out only to open it.
+      if (!fieldOpen) {
+        if (!(await session.writeViaMux(resolved.keys))) return refuseInput();
+        // The digit stays typed either way, so on a failure the dialog is still up: give the item
+        // back, and let the caller try again.
+        if (!capture || !(await waitForFreeTextField(capture, answer.option!))) {
+          approvalInbox.restore(taken);
+          return createErrorResponse(ApiErrorCode.CONFLICT, 'The text field did not open');
+        }
+      }
+      // The field keeps text typed into it before, which the answer would extend.
+      if (!(await session.writeViaMux(CLEAR_FIELD))) return refuseInput();
+      if (!(await session.writeViaMux(resolved.then))) return refuseInput();
+    } else {
+      // A digit, and the Left and Right arrows of Back and Next, act on the option list only.
+      if (fieldOpen && (/^\d$/.test(resolved.keys) || answer.action === 'next' || answer.action === 'back')) {
+        // Leave the field first, or the digit lands in it as text and the arrows move its caret.
+        if (!(await session.writeViaMux(CLEAR_FIELD)) || !(await session.writeViaMux(UP_ARROW))) {
+          return refuseInput();
+        }
+        if (!(await waitForFreeTextField(capture!, field!.n, false))) {
+          approvalInbox.restore(taken);
+          return createErrorResponse(ApiErrorCode.CONFLICT, 'The selection did not leave the text field');
+        }
+      }
+      if (!(await session.writeViaMux(resolved.keys))) return refuseInput();
     }
     const glyph = getCli(session.mode)?.capabilities.workDetect?.promptGlyph ?? '';
     const isComposer = (frame: string) => composerOnScreen(frame, glyph);
-    if (resolved.then) {
-      // The digit stays typed either way, so on a failure the dialog is still up: give the item
-      // back, and let the caller try again.
-      if (!capture || !(await waitForFreeTextField(capture, answer.option!))) {
-        approvalInbox.restore(taken);
-        return createErrorResponse(ApiErrorCode.CONFLICT, 'The text field did not open');
-      }
-      if (!(await session.writeViaMux(resolved.then))) {
-        approvalInbox.restore(taken);
-        return createErrorResponse(ApiErrorCode.OPERATION_FAILED, 'Session is not accepting input');
-      }
-    }
-    // Only a tabbed dialog has a next step: a permission prompt or a single question closes on
-    // its answer. A session without a tmux pane has no frame to read: its reader falls back to
-    // the byte buffer, whose tail can still hold the step just answered.
-    if (capture && taken.tabbed && session.muxName) approvalInbox.followUp(taken, capture, isComposer);
+    // A tabbed dialog moves to its next step, and any dialog whose answer only moved the selection
+    // stays up: either gets a new item (`followUp`). A session without a tmux pane has no frame
+    // to read: its reader falls back to the byte buffer, whose tail can still hold the step just
+    // answered.
+    if (capture && session.muxName) approvalInbox.followUp(taken, capture, isComposer);
     return { success: true, data: { id: item.id, sessionId: item.sessionId, action: answer.action } };
   });
 
