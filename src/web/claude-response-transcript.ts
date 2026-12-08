@@ -18,6 +18,9 @@
  * the state for that one answer, and parsed for good once its newline arrives, so the answer
  * always equals a parse of the whole file.
  *
+ * The file keeps every branch of the conversation, and the parser answers the branch the newest
+ * prompt continues. See {@link ClaudeResponseParser} for how a rewind shows up in the file.
+ *
  * @dependency prompt-cache-keepwarm.ts (KEEP_WARM_NUDGE), claude-slash-commands.ts (typed commands,
  *   skill listings), utils/lru-map.ts
  */
@@ -77,6 +80,10 @@ export interface ClaudeResponseTranscript {
 
 interface ClaudeTranscriptEntry {
   type?: string;
+  // Every conversation row names the row it follows. The file keeps a branch the user left with
+  // `/rewind`, and the next prompt names a row from before it (ClaudeResponseParser).
+  uuid?: string;
+  parentUuid?: string | null;
   timestamp?: string;
   isMeta?: boolean;
   isSidechain?: boolean;
@@ -154,6 +161,19 @@ const IDLE_COMPACTION_NOTICE = /^Compacted while idle\b/;
 /** The typed command that runs a manual compaction, with or without instructions. */
 const COMPACT_COMMAND = /^\/compact(?:\s|$)/;
 
+/** The parser's state just before a prompt, kept to go back to when the user rewinds past it. */
+interface BranchPoint {
+  count: number;
+  /** A manual compaction's divider that ended the state, drawn after the first `count` messages. */
+  compaction?: ClaudeResponseMessage;
+  turn: number;
+  keepAliveTurn: boolean;
+  lastText: string;
+  lastTimestamp: string;
+  userFragments: string[];
+  assistantFragments: string[];
+}
+
 /**
  * Claude writes an append-only event log: tool results arrive as user rows,
  * thinking/tool_use rows carry no text, and a prompt typed while the agent is
@@ -169,6 +189,17 @@ const COMPACT_COMMAND = /^\/compact(?:\s|$)/;
  *
  * The state is the parse so far, fed one line at a time, so a reader can stop at the end of the
  * file and go on from there when it grows.
+ *
+ * A rewind writes nothing to the file. `/rewind` and Esc on a prompt Claude has not answered yet
+ * put Claude Code back at an earlier prompt, but the rows after it stay in the file. The next
+ * prompt then names, as its `parentUuid`, the row that the earlier prompt followed, and Claude
+ * Code shows the conversation along that chain only. So the parser keeps its state from just
+ * before each prompt, under the row that prompt followed ({@link BranchPoint}). When a new prompt
+ * follows such a row and it is not the row just before it, the parser goes back to that state:
+ * the left branch disappears from the answer. Measured on Claude Code 2.1.337 across 457
+ * transcripts: eight prompts started a new branch, and each was a rewind or a re-sent prompt with
+ * a fresh timestamp. Until that next prompt arrives, the left branch is all the file holds, so it
+ * stays in the answer.
  */
 export class ClaudeResponseParser {
   private lastText = '';
@@ -184,6 +215,12 @@ export class ClaudeResponseParser {
   private keepAliveTurn = false;
   // The skills the `skill_listing` rows name so far, in listing order.
   private skills = new Map<string, SlashCommand>();
+  // The `uuid` of the last conversation row, so a prompt that follows an earlier row is noticed.
+  private lastRowUuid: string | null = null;
+  // The state before each prompt, keyed by the row the prompt followed.
+  private branchPoints = new Map<string, BranchPoint>();
+  // The prompts' own uuids. A row seen twice is a replay, never a new branch.
+  private promptUuids = new Set<string>();
 
   /** A parser in the same state, for parsing a line that may not be finished yet. */
   clone(): ClaudeResponseParser {
@@ -196,6 +233,9 @@ export class ClaudeResponseParser {
     copy.turn = this.turn;
     copy.keepAliveTurn = this.keepAliveTurn;
     copy.skills = new Map(this.skills);
+    copy.lastRowUuid = this.lastRowUuid;
+    copy.branchPoints = new Map(this.branchPoints);
+    copy.promptUuids = new Set(this.promptUuids);
     return copy;
   }
 
@@ -248,6 +288,47 @@ export class ClaudeResponseParser {
     this.currentAssistantFragments.clear();
   }
 
+  /**
+   * Called for a prompt the user sent, before the parser draws it. When the prompt follows a row
+   * that an earlier prompt followed too, and that row is not the one just before it, the user
+   * rewound: the state goes back to where it was before that earlier prompt. Otherwise the
+   * state before this prompt is kept under the row it follows, and that row is returned.
+   */
+  private followBranch(entry: ClaudeTranscriptEntry): string | null {
+    const parent = typeof entry.parentUuid === 'string' && entry.parentUuid ? entry.parentUuid : null;
+    const uuid = typeof entry.uuid === 'string' && entry.uuid ? entry.uuid : null;
+    if (!parent || !uuid || this.promptUuids.has(uuid)) return null;
+    this.promptUuids.add(uuid);
+    const point = this.branchPoints.get(parent);
+    if (!point) {
+      this.branchPoints.set(parent, {
+        count: this.messages.length,
+        turn: this.turn,
+        keepAliveTurn: this.keepAliveTurn,
+        lastText: this.lastText,
+        lastTimestamp: this.lastTimestamp,
+        userFragments: [...this.currentUserFragments],
+        assistantFragments: [...this.currentAssistantFragments],
+      });
+      return parent;
+    }
+    if (parent === this.lastRowUuid || point.count > this.messages.length) return null;
+    // A new array, never a truncation: an earlier answer and a clone share the old one.
+    this.messages = this.messages.slice(0, point.count);
+    if (point.compaction) this.messages.push(point.compaction);
+    this.turn = point.turn;
+    this.keepAliveTurn = point.keepAliveTurn;
+    this.lastText = point.lastText;
+    this.lastTimestamp = point.lastTimestamp;
+    this.currentUserFragments = new Set(point.userFragments);
+    this.currentAssistantFragments = new Set(point.assistantFragments);
+    // Points inside the left branch name rows no prompt can follow any more.
+    for (const [key, later] of this.branchPoints) {
+      if (later.count > point.count) this.branchPoints.delete(key);
+    }
+    return null;
+  }
+
   feedLine(line: string): void {
     if (!line) return;
     let entry: ClaudeTranscriptEntry;
@@ -256,6 +337,11 @@ export class ClaudeResponseParser {
     } catch {
       return;
     }
+    this.feedEntry(entry);
+    if (!entry.isSidechain && typeof entry.uuid === 'string' && entry.uuid) this.lastRowUuid = entry.uuid;
+  }
+
+  private feedEntry(entry: ClaudeTranscriptEntry): void {
     // The `/` menu's skills come from every `skill_listing` row (claude-slash-commands.ts).
     if (entry.type === 'attachment' && entry.attachment?.type === 'skill_listing') {
       noteSkillListing(this.skills, entry.attachment);
@@ -280,6 +366,7 @@ export class ClaudeResponseParser {
       if (queued.origin?.kind !== 'human' || queued.commandMode !== 'prompt') return;
       const text = typeof queued.prompt === 'string' ? queued.prompt.trim() : '';
       if (!text || isClaudeSyntheticUserMessage(entry, text)) return;
+      this.followBranch(entry);
       if (this.currentUserFragments.has(text)) return;
       this.pushUserMessage(text, queued.timestamp || entry.timestamp, true);
       return;
@@ -347,13 +434,23 @@ export class ClaudeResponseParser {
         return;
       }
       if (typed !== null) {
-        if (typed === '/clear' || this.currentUserFragments.has(typed)) return;
+        if (typed === '/clear') return;
+        const recorded = this.followBranch(entry);
+        if (this.currentUserFragments.has(typed)) return;
         // Claude Code writes `/compact` after the compaction it ran: the boundary, the summary,
         // then the command, whose own timestamp is the earlier one (measured on 2.1.340). The
         // command goes before its divider, where the user typed it, and the divider joins its turn.
         const boundary = this.messages.at(-1);
         if (boundary?.compaction === 'manual' && COMPACT_COMMAND.test(typed)) {
           this.messages.pop();
+          // The state kept before the command ended with the divider. It now sits after the
+          // command, so the point keeps it apart: a rewind to before the command draws the
+          // divider again, since the compaction stays in the chain. A new object: a clone
+          // shares the old one.
+          const point = recorded ? this.branchPoints.get(recorded) : undefined;
+          if (recorded && point) {
+            this.branchPoints.set(recorded, { ...point, count: this.messages.length, compaction: boundary });
+          }
           this.pushUserMessage(typed, entry.timestamp, false);
           // A new object, never an edit: an earlier answer and a clone share the old one.
           this.messages.push({ ...boundary, turn: this.turn });
@@ -385,6 +482,7 @@ export class ClaudeResponseParser {
         return;
       }
       if (isClaudeSyntheticUserMessage(entry, text)) return;
+      this.followBranch(entry);
       // Claude replays the initial user row while restoring a transcript, and
       // a CLI that also wrote an absorbed prompt as a user row would double it.
       // Both collapse here. The same prompt sent again AFTER a reply is a
