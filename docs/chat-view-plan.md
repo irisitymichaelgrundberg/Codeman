@@ -300,7 +300,10 @@ The card works like this:
 
 - It shows the dialog's own text and each option's description, all read from the pane.
 - A multi-select question shows its boxes, and a click ticks one.
-- The free-text option (`Type something`) opens a field. Its text goes with the digit.
+- The free-text option (`Type something.`, or `Type something else` from Claude Code
+  2.1.339) opens a field. Its text goes with the digit. A field already open in the terminal
+  takes every key as text, so the server empties it and moves the selection off it before
+  another option's digit, Next or Back.
 - Next and Back move a dialog that has question tabs to its next or previous question, so a
   skipped or wrong answer can be changed. Cancel sends Esc.
 - A dialog with question tabs shows which question is on screen, such as `(2/3)`. The
@@ -325,7 +328,9 @@ tool result, which records the answers by question.
 An AskUserQuestion with several questions, or a multi-select one, stays on screen after
 each answer, and Claude Code fires no hook for its next step. The server reads the pane
 once more after such an answer and opens a new inbox item for the step it finds, so the
-card follows the dialog to its review screen. The card keeps its old content, with its
+card follows the dialog to its review screen. A dialog without tabs gets a new item too
+while the same question is still on screen, so an answer that only moved the selection
+cannot leave the question without a card. The card keeps its old content, with its
 buttons off, until that item arrives or 2.5 seconds pass. A dialog that parsed no options,
 or one from a CLI whose keys Codeman cannot verify, keeps the notice below.
 

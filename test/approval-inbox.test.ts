@@ -14,6 +14,7 @@ import {
   looksLikeOpenDialog,
   freeTextFieldOpen,
   parseDialogOptions,
+  sameQuestion,
   type ApprovalItem,
   type ApprovalResolvedInfo,
 } from '../src/web/approval-inbox.js';
@@ -65,6 +66,22 @@ const LIVE_DIALOG_FRAME = [
   '  4. Chat about this',
   '',
   'Enter to select · ↑/↓ to navigate · Esc to cancel',
+].join('\n');
+
+// A single question on Claude Code 2.1.339, which titles it `Ask · <header>` and labels the
+// free-text option `Type something else` (measured 2026-12-08).
+const ASK_339_FRAME = [
+  '────────────────────────────────────────',
+  '  Ask · Color',
+  '',
+  '  Which color do you prefer?',
+  '  ❯ 1. Red',
+  '       The color red.',
+  '    2. Blue',
+  '       The color blue.',
+  '    3. Type something else',
+  '',
+  '  ↑/↓ to navigate · Enter to select · Esc to cancel',
 ].join('\n');
 
 const WORKING_FRAME = [
@@ -186,7 +203,11 @@ describe('ApprovalInbox', () => {
   });
 
   describe('followUp (the next step of a tabbed dialog)', () => {
-    const answered = () => inbox.notePrompt({ sessionId: 's1', sessionName: 'w1', kind: 'permission' });
+    const answered = () => {
+      const item = inbox.notePrompt({ sessionId: 's1', sessionName: 'w1', kind: 'permission' });
+      item.tabbed = true;
+      return item;
+    };
 
     it('reads once more when the first read finds the next step not painted yet', () => {
       const item = answered();
@@ -206,6 +227,37 @@ describe('ApprovalInbox', () => {
       inbox.followUp(
         item,
         () => ['Two ways:', '1. Rebase', '2. Merge'].join('\n'),
+        () => false
+      );
+      vi.advanceTimersByTime(3000);
+      expect(inbox.getForSession('s1')).toBeUndefined();
+    });
+
+    it('opens an item again for an untabbed question its answer left on screen', () => {
+      // The free-text option's digit alone only moves the selection, so the question stays up.
+      const moved = ASK_339_FRAME.replace('❯ 1. Red', '  1. Red').replace('  3. Type', '❯ 3. Type');
+      const item = inbox.notePrompt({ sessionId: 's1', sessionName: 'w1', kind: 'permission', capture: () => moved });
+      inbox.take(item.id);
+      inbox.followUp(
+        item,
+        () => moved,
+        () => false
+      );
+      vi.advanceTimersByTime(700);
+      expect(inbox.getForSession('s1')?.question).toBe('Which color do you prefer?');
+    });
+
+    it('opens none for another untabbed dialog, which gets its own hook', () => {
+      const item = inbox.notePrompt({
+        sessionId: 's1',
+        sessionName: 'w1',
+        kind: 'permission',
+        capture: () => ASK_339_FRAME,
+      });
+      inbox.take(item.id);
+      inbox.followUp(
+        item,
+        () => LIVE_DIALOG_FRAME,
         () => false
       );
       vi.advanceTimersByTime(3000);
@@ -462,6 +514,17 @@ describe('ApprovalInbox', () => {
       frame = TWO_OPTION_FRAME;
       expect(inbox.verifyStillAnswerable(item.id)).toBe(true);
       expect(inbox.getById(item.id)?.options).toHaveLength(2);
+    });
+
+    it('tells clients when the refreshed dialog differs, and only then', () => {
+      const { updated } = collect(inbox);
+      let frame = PERMISSION_FRAME;
+      const item = inbox.notePrompt({ sessionId: 's1', sessionName: 'w1', kind: 'permission', capture: () => frame });
+      expect(inbox.verifyStillAnswerable(item.id)).toBe(true);
+      expect(updated).toHaveLength(0);
+      frame = TWO_OPTION_FRAME;
+      expect(inbox.verifyStillAnswerable(item.id)).toBe(true);
+      expect(updated.map((i) => i.options?.length)).toEqual([2]);
     });
 
     it('is inconclusive (allows) for items that never parsed options', () => {
@@ -798,7 +861,87 @@ describe('parseQuestionStep', () => {
   });
 });
 
+describe('Claude Code 2.1.339 question tabs', () => {
+  let shared: ApprovalInbox | undefined;
+  const inbox339 = () => (shared ??= new ApprovalInbox());
+  afterEach(() => {
+    shared?.stop();
+    shared = undefined;
+  });
+  // Rows captured with `capture-pane -e` on 2.1.339 (2026-12-08): a bold `Ask`, the tabs set
+  // apart by spaces, a `✔` after each answered one, and the current tab in reverse video.
+  const tabRow = (row: string) =>
+    [
+      '────────────────────────────────────────',
+      row,
+      '',
+      '  Which size do you prefer?',
+      '  ❯ 1. Small',
+      '    2. Large',
+      '    3. Type something else',
+      '',
+      '  ↑/↓ to navigate · ←/→ to switch · Enter to select · Esc to cancel',
+    ].join('\n');
+  const FIRST = '  \x1b[1mAsk\x1b[0m\x1b[39m\x1b[49m \x1b[1;7m Color \x1b[0m\x1b[39m\x1b[49m  Size   Submit';
+  const SECOND = '  \x1b[1mAsk\x1b[0m\x1b[39m\x1b[49m  Color ✔  \x1b[1;7m Size \x1b[0m\x1b[39m\x1b[49m  Submit';
+  const REVIEW = '  \x1b[1mAsk\x1b[0m\x1b[39m\x1b[49m  Color ✔   Size ✔  \x1b[1;7m Submit \x1b[0m\x1b[39m\x1b[49m';
+
+  it('reads the tab row as tabs, and the highlighted tab as the step', () => {
+    expect(parseQuestionStep(tabRow(FIRST))).toEqual({ index: 1, total: 2 });
+    expect(parseQuestionStep(tabRow(SECOND))).toEqual({ index: 2, total: 2 });
+    expect(parseQuestionStep(tabRow(REVIEW))).toEqual({ index: 3, total: 2 });
+    const frame = tabRow(SECOND);
+    expect(parseDialog(normalizeCapturedFrame(frame), frame)).toMatchObject({
+      question: 'Which size do you prefer?',
+      tabbed: true,
+    });
+  });
+
+  it('marks the open free-text field by its footer, though its row shows the typed text', () => {
+    const open = ASK_339_FRAME.replace('  ❯ 1. Red', '    1. Red')
+      .replace('    3. Type something else', '  ❯ 3. abc')
+      .replace('Enter to select', 'Enter to submit · ctrl+g to edit in VS Code');
+    expect(parseDialog(open)?.options.map((o) => o.input)).toEqual([undefined, undefined, true]);
+    expect(freeTextFieldOpen(open, 3)).toBe(true);
+  });
+
+  it('keeps the free-text mark on a row whose label became typed text', () => {
+    let frame = ASK_339_FRAME;
+    const item = inbox339().notePrompt({
+      sessionId: 's1',
+      sessionName: 'w1',
+      kind: 'permission',
+      capture: () => frame,
+    });
+    frame = ASK_339_FRAME.replace('Type something else', 'abc');
+    expect(inbox339().verifyStillAnswerable(item.id)).toBe(true);
+    expect(item.options?.find((o) => o.n === 3)).toMatchObject({ label: 'abc', input: true });
+  });
+
+  it("keeps a single question's `Ask · <header>` out of its text, untabbed", () => {
+    expect(parseDialog(ASK_339_FRAME)).toMatchObject({ question: 'Which color do you prefer?', tabbed: false });
+  });
+});
+
 describe('parseDialog: what a question card needs', () => {
+  it("reads Claude Code 2.1.339's `Type something else` as the free-text option", () => {
+    expect(parseDialog(ASK_339_FRAME)?.options).toEqual([
+      { n: 1, label: 'Red', description: 'The color red.' },
+      { n: 2, label: 'Blue', description: 'The color blue.' },
+      { n: 3, label: 'Type something else', input: true },
+    ]);
+  });
+
+  it('compares questions without their line wrapping', () => {
+    expect(
+      sameQuestion(
+        'Should it be part of this review, meaning it\ngets checked?',
+        'Should it be part of\nthis review, meaning it gets checked?'
+      )
+    ).toBe(true);
+    expect(sameQuestion('Which color?', 'Which sizes?')).toBe(false);
+  });
+
   it('reads the review screen of a tabbed question as its own step', () => {
     const frame = [
       '────────────────────────────────────────',

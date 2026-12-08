@@ -57,7 +57,10 @@ export interface ApprovalOption {
    * without one. The label keeps its box, so a client that ignores this still shows the state.
    */
   checked?: boolean;
-  /** An AskUserQuestion's free-text option (`Type something`): its digit opens a text field. */
+  /**
+   * An AskUserQuestion's free-text option (`Type something.`, or `Type something else` since
+   * Claude Code 2.1.339): its digit opens a text field.
+   */
   input?: boolean;
 }
 
@@ -270,12 +273,16 @@ const SGR_SPLIT_PATTERN = /(\x1b\[[\d;]*m)/;
 // eslint-disable-next-line no-control-regex
 const SGR_PARAMS_PATTERN = /^\x1b\[([\d;]*)m$/;
 const TAB_GLYPH_PATTERN = /[☐☒✔]\s/g;
+/** Claude Code 2.1.339's tab row starts with a bold `Ask` (see {@link parseQuestionStep}). */
+const ASK_TAB_ROW_PREFIX_PATTERN = /^\s*Ask(?:\s+|$)/;
 
 /**
  * Read which question a tabbed AskUserQuestion shows, from a STYLED frame (`capture-pane -e`).
- * Claude Code marks the current tab only by its background colour, which a plain frame loses:
+ * Claude Code marks the current tab only by its background colour or reverse video, which a
+ * plain frame loses. 2.1.337 draws a box before each tab, 2.1.339 a `✔` after each answered one:
  *
  *     ←  [bg] ☐ Color [/bg]  ☐ Size  ☐ Shape  ✔ Submit  →
+ *     Ask  Color ✔  [rev] Size [/rev]  Submit
  *
  * Every tab but a last `Submit` one is a question. Returns undefined without a tab row or a
  * highlighted tab.
@@ -283,14 +290,32 @@ const TAB_GLYPH_PATTERN = /[☐☒✔]\s/g;
 export function parseQuestionStep(raw: string | null | undefined): QuestionStep | undefined {
   if (!raw) return undefined;
   const rows = raw.replace(CURSOR_POSITION_PATTERN, (_m, _row, col) => (!col || col === '1' ? '\n' : ' ')).split('\n');
-  const row = [...rows].reverse().find((line) => DIALOG_ARROW_TABS_PATTERN.test(stripAnsi(line)));
+  const row = [...rows].reverse().find((line) => {
+    const plain = stripAnsi(line);
+    return DIALOG_ARROW_TABS_PATTERN.test(plain) || DIALOG_ASK_TABS_PATTERN.test(plain);
+  });
   if (!row) return undefined;
+  const askRow = DIALOG_ASK_TABS_PATTERN.test(stripAnsi(row));
   const tabs: { label: string; current: boolean }[] = [];
   let background = false;
+  let seenAsk = false;
   for (const part of row.split(SGR_SPLIT_PATTERN)) {
     const sgr = part.match(SGR_PARAMS_PATTERN);
     if (sgr) {
       background = nextBackground(background, sgr[1]);
+      continue;
+    }
+    if (askRow) {
+      // Tabs are set apart by two or more spaces; the highlighted one pads its label with one.
+      let text = part;
+      if (!seenAsk && ASK_TAB_ROW_PREFIX_PATTERN.test(text)) {
+        text = text.replace(ASK_TAB_ROW_PREFIX_PATTERN, '');
+        seenAsk = true;
+      }
+      for (const token of text.split(/\s{2,}/)) {
+        const label = token.replace(/\s*✔$/, '').trim();
+        if (label) tabs.push({ label, current: background });
+      }
       continue;
     }
     TAB_GLYPH_PATTERN.lastIndex = 0;
@@ -412,6 +437,12 @@ const DIALOG_RULE_PATTERN = /^\s*[─━-]{3,}.*$/;
 /** The question tabs of an AskUserQuestion: `←  ☐ Color  ☒ Sizes  ✔ Submit  →`, or `☐ Fruit` alone. */
 const DIALOG_TABS_PATTERN = /^\s*(?:←\s.*→|[☐☒✔]\s\S.*)\s*$/;
 const DIALOG_ARROW_TABS_PATTERN = /^\s*←\s.*→\s*$/;
+/**
+ * Claude Code 2.1.339's header over an AskUserQuestion: `Ask  Color ✔   Size   Submit` for
+ * several questions, `Ask · Color` for one. Only the first has tabs to move between.
+ */
+const DIALOG_ASK_TABS_PATTERN = /^\s*Ask {2,}\S.*\S {2,}Submit\s*$/;
+const DIALOG_ASK_HEADER_PATTERN = /^\s*Ask · \S.*$/;
 /** The footer Claude Code draws under a dialog: `Enter to select · ↑/↓ to navigate · Esc to cancel`. */
 const DIALOG_FOOTER_PATTERN = /\bEsc to cancel\b/;
 
@@ -425,7 +456,9 @@ export function looksLikeOpenDialog(context: string | undefined): boolean {
   const scan = scanDialogOptions(context);
   if (!scan || !scan.options.some((o) => /❯/.test(scan.lines[o.line]))) return false;
   if (scan.lines.slice(-6).some((line) => DIALOG_FOOTER_PATTERN.test(line))) return true;
-  return scan.lines.slice(0, scan.options[0].line).some((line) => DIALOG_ARROW_TABS_PATTERN.test(line));
+  return scan.lines
+    .slice(0, scan.options[0].line)
+    .some((line) => DIALOG_ARROW_TABS_PATTERN.test(line) || DIALOG_ASK_TABS_PATTERN.test(line));
 }
 
 /**
@@ -437,9 +470,25 @@ export function freeTextFieldOpen(raw: string | null | undefined, n: number): bo
   const option = scan?.options.find((o) => o.n === n);
   return !!option && /❯/.test(scan!.lines[option.line]);
 }
+
+/**
+ * Whether two reads of a dialog's question are the same question. A pane of another width wraps
+ * the question at other places, so line breaks and runs of spaces do not count.
+ */
+export function sameQuestion(a: string | undefined, b: string | undefined): boolean {
+  const flat = (text: string | undefined) => (text ?? '').replace(/\s+/g, ' ').trim();
+  return flat(a) === flat(b);
+}
 const QUESTION_GUTTER_PATTERN = /^│\s?/;
 const CHECKBOX_PATTERN = /^\[([ ✔✓xX])\]\s*/;
-const FREE_TEXT_OPTION_PATTERN = /^Type something\.?$/i;
+// Claude Code 2.1.337 drew `Type something.`; 2.1.339 draws `Type something else`.
+const FREE_TEXT_OPTION_PATTERN = /^Type something(?: else)?\.?$/i;
+/**
+ * The footer Claude Code 2.1.339 draws while the free-text field is open:
+ * `Enter to submit · ctrl+g to edit in VS Code · Esc to cancel`. The field's row then shows the
+ * text typed into it in place of its label, so this footer is what marks the row.
+ */
+const FREE_TEXT_FOOTER_PATTERN = /\bctrl\+g to edit\b/;
 const MAX_DESCRIPTION_CHARS = 600;
 const MAX_QUESTION_CHARS = 600;
 const MAX_QUESTION_LINES = 8;
@@ -485,6 +534,10 @@ export function parseDialog(context: string | undefined, raw?: string | null): P
     if (description.length) option.description = description.join(' ').slice(0, MAX_DESCRIPTION_CHARS);
     return option;
   });
+  if (lines.slice(-6).some((line) => FREE_TEXT_FOOTER_PATTERN.test(line))) {
+    const at = found.findIndex((o) => /❯/.test(lines[o.line]));
+    if (at >= 0) options[at].input = true;
+  }
   let tabbed = false;
   const above: string[] = [];
   let top = -1;
@@ -494,8 +547,8 @@ export function parseDialog(context: string | undefined, raw?: string | null): P
       top = at;
       break;
     }
-    if (DIALOG_TABS_PATTERN.test(line)) {
-      tabbed = DIALOG_ARROW_TABS_PATTERN.test(line);
+    if (DIALOG_TABS_PATTERN.test(line) || DIALOG_ASK_TABS_PATTERN.test(line) || DIALOG_ASK_HEADER_PATTERN.test(line)) {
+      tabbed = DIALOG_ARROW_TABS_PATTERN.test(line) || DIALOG_ASK_TABS_PATTERN.test(line);
       // The dialog's rule sits on the row above its tabs.
       top = at > 0 && DIALOG_RULE_PATTERN.test(lines[at - 1]) ? at - 1 : -1;
       break;
@@ -704,7 +757,10 @@ export class ApprovalInbox {
       return true; // never parsed and the pane is not visibly working: unreadable, not gone
     }
     item.context = context;
+    const before = dialogFields(item);
     applyDialog(item, dialog, raw);
+    // A card drawn from the old read would send a question the server no longer holds.
+    if (!this.stopped && dialogFields(item) !== before) this.onUpdated?.(item);
     return true;
   }
 
@@ -778,6 +834,11 @@ export class ApprovalInbox {
    * step, if it is still on screen: an AskUserQuestion's next question, a ticked box, or its
    * review screen (see FOLLOW_UP_DELAY_MS). The new item copies the answered one's hook fields.
    *
+   * A dialog without tabs closes on its answer, unless the answer only moved its selection, as a
+   * free-text option's digit alone does. So after such a dialog a new item opens only while the
+   * same question is still on screen; another dialog gets its own hook, whose tool the answered
+   * item's fields would misname.
+   *
    * A frame counts as the next step only when it looks like a dialog ({@link looksLikeOpenDialog}),
    * shows no working line, and shows no composer (`isComposer`). A frame with none of those is
    * read once more, at twice the delay, in case the next step was not painted yet. Once the dialog is gone, the composer is back or the turn
@@ -809,6 +870,10 @@ export class ApprovalInbox {
           // yet. One more read, so a slow paint does not leave a dialog with no card.
           if (attempt === 0) this.followUp(answered, capture, isComposer, 1);
           return;
+        }
+        if (!answered.tabbed) {
+          const question = parseDialog(context, raw)?.question;
+          if (answered.question === undefined || !sameQuestion(question, answered.question)) return;
         }
         this.notePrompt({
           sessionId: answered.sessionId,
@@ -998,8 +1063,25 @@ export class ApprovalInbox {
   }
 }
 
+/** The fields {@link applyDialog} writes, as one string, to tell whether a read changed them. */
+function dialogFields(item: ApprovalItem): string {
+  return JSON.stringify([item.options, item.question, item.tabbed, item.step, item.preface]);
+}
+
 /** Copy a parse onto an item. The fields go together, so a new parse never mixes with an old one. */
 function applyDialog(item: ApprovalItem, dialog: ParsedDialog, raw: string | null): void {
+  // Text typed into the free-text field replaces its label, and once the selection leaves the
+  // field no footer marks it either. The same dialog keeps its free-text row, so keep the mark.
+  const field = item.options?.find((o) => o.input)?.n;
+  if (
+    field !== undefined &&
+    item.options?.length === dialog.options.length &&
+    !dialog.options.some((o) => o.input) &&
+    sameQuestion(item.question, dialog.question)
+  ) {
+    const option = dialog.options.find((o) => o.n === field);
+    if (option) option.input = true;
+  }
   item.options = dialog.options;
   if (dialog.question) item.question = dialog.question;
   else delete item.question;

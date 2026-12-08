@@ -1213,7 +1213,9 @@ Object.assign(CodemanApp.prototype, {
       actions.append(back);
     }
     // Claude Code's review screen is the last tab, so the Right arrow has nowhere to go there.
-    if (item.tabbed && !/^Review your answers/.test(item.question || '')) {
+    // 2.1.337 titles it; 2.1.339 does not, so the step after the last question marks it too.
+    const onReview = /^Review your answers/.test(item.question || '') || (step && step.index > step.total);
+    if (item.tabbed && !onReview) {
       actions.append(
         button('chat-view-btn', this._chatViewT('Next'), () => this._chatViewAnswerQuestion(item, { action: 'next' }))
       );

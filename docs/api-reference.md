@@ -1505,9 +1505,14 @@ Design: [`approvals-inbox-plan.md`](approvals-inbox-plan.md).
   choices parsed confidently. The same parse also fills these fields:
   - an option's `description`, the indented line under it in an AskUserQuestion;
   - `checked` for a multi-select question's box, where `label` keeps the `[✔]` or `[ ]`;
-  - `input` on the free-text option (`Type something`);
+  - `input` on the free-text option (`Type something.`, or `Type something else` from
+    Claude Code 2.1.339). Text typed into that option's field replaces its label, so 2.1.339's
+    footer `ctrl+g to edit` marks the selected option while the field is open, and an item
+    keeps the mark on that row for the same question;
   - `question`, the dialog's text above its options;
-  - `tabbed` when the dialog has question tabs;
+  - `tabbed` when the dialog has question tabs: `←  ☐ Color  ☐ Size  ✔ Submit  →` up to
+    2.1.337, `Ask  Color ✔  Size  Submit` from 2.1.339. A single question's `Ask · <header>`
+    row is not part of `question`;
   - `step` on a tabbed dialog, `{ index, total }`: the question shown, 1-based, out of
     `total` questions. `index` is `total + 1` on the review screen. The server reads it from
     the highlighted tab, so it is absent when the frame shows no highlight.
@@ -1527,18 +1532,32 @@ Design: [`approvals-inbox-plan.md`](approvals-inbox-plan.md).
   `options`), or `{ action: 'text', text }` (idle prompts only; submits the
   line as a prompt). Three more actions answer an AskUserQuestion:
   - `{ action: 'option', option: n, text }` picks the free-text option `n` (one with
-    `input: true`, else `400`). The server sends the digit, then the text and Enter.
+    `input: true`, else `400`). The server sends the digit, waits for the field to open, then
+    sends Ctrl+U to empty it and the text and Enter. When the field is already open, the
+    digit is left out, since the field would take it as text.
   - `{ action: 'next' }` sends the Right arrow, which moves a `tabbed` dialog to its next
     question or its review screen. An untabbed item gets `400`.
   - `{ action: 'back' }` sends the Left arrow, which moves a `tabbed` dialog back one
     question so an answer can be changed. On the first question Claude Code ignores it.
     An untabbed item gets `400`.
 
+  While the free-text field holds the selection it takes every key as text, and its text rides
+  along with another option as a note. So before a digit, `next` or `back` the server sends
+  Ctrl+U and the Up arrow, and waits until the selection has left the field (`409` when it
+  does not).
+
+  An answer may carry `seen`, the `question` the client showed. The server compares it with
+  the question on screen, ignoring line breaks and runs of spaces, since a pane of another
+  width wraps it elsewhere, and answers `409` when they differ. A re-read before an answer
+  that changes the item's parse sends `approval:updated`.
+
   A tabbed dialog stays on screen after an answer. It moves to the next question, ticks a
   box, or shows its review screen, and Claude Code fires no hook for that. So the server
-  reads the pane 700 ms after a `tabbed` answer and opens a new item for the step it finds,
-  with the answered item's hook fields. It opens none once the composer or a working line
-  is back. `404 NOT_FOUND` when the item is no longer pending,
+  reads the pane 700 ms after an answer and opens a new item for the step it finds, with the
+  answered item's hook fields. An untabbed dialog gets a new item only while the same
+  question is still on screen, as after a free-text option's digit sent without text. It
+  opens none once the composer or a working line is back. `404 NOT_FOUND` when the item is
+  no longer pending,
   `400 INVALID_INPUT` for an `answerInTerminal` item (`<CLI> approvals must be
   answered in the terminal`), `409 CONFLICT` when the dialog left the screen or
   another actor answered first, `422 OPERATION_FAILED` when the session refused input.
