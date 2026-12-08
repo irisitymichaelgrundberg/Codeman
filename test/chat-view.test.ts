@@ -20,6 +20,10 @@
  *   asks whether to trust a new folder). The chat view reads the screen after sending one, shows
  *   the waiting notice while the composer is missing from a live pane, refuses Send, and reads
  *   again until the composer is back.
+ * - A question or permission dialog whose options the server parsed shows as a card. A click
+ *   answers through `POST /api/approvals/:id/answer`, the card waits for the dialog's next step,
+ *   the free-text option opens a field, and every pane string goes into the card as text. An
+ *   item the card cannot answer keeps the "waiting in the terminal" notice.
  * - Codeman's own keep-alive turn shows no status line and no Stop button.
  * - The toggle chord is swallowed by the xterm key handler, so it never types into the session.
  *
@@ -309,7 +313,12 @@ interface ChatApp {
   _chatViewRenderStatus: () => void;
   shouldToggleChatViewFromShortcut: (e: Partial<KeyboardEvent>) => boolean;
   _chatViewSlashUpdate: () => void;
+  _chatViewSeedApprovals: (items: Record<string, unknown>[]) => void;
+  _chatViewNoteApproval: (item: Record<string, unknown>) => void;
+  _chatViewDropApproval: (info: Record<string, unknown>) => void;
+  seedApprovals?: Api;
   _chatView: {
+    question: HTMLElement;
     slashMenu: HTMLElement;
     root: HTMLElement;
     toggle: HTMLElement;
@@ -657,6 +666,22 @@ describe('chat view module', () => {
     expect(nodes[2].getAttribute('role')).toBe('separator');
     expect(nodes[2].textContent).toBe('Compacted while idle, before the prompt cache expired');
     expect(nodes[3].classList.contains('rv-msg-cont')).toBe(false);
+  });
+
+  it('draws an interruption as a divider, not as a message from the user', async () => {
+    const messages: (Msg & { interrupted?: boolean })[] = [
+      { role: 'user', text: 'Ask me', turn: 1 },
+      { role: 'assistant', text: 'Request interrupted by user for tool use', turn: 1, interrupted: true },
+      { role: 'assistant', text: 'Asking again.', turn: 1 },
+    ];
+    const { app } = loadModule({ messages: [messages] });
+    app.setChatViewMode('s1', 'chat');
+    app.onChatViewActiveSession('s1');
+    await settle();
+    const nodes = Array.from(app._chatView.thread.children) as HTMLElement[];
+    expect(nodes[1].className).toBe('chat-view-divider');
+    expect(nodes[1].textContent).toBe('Request interrupted by user for tool use');
+    expect(nodes[2].classList.contains('rv-msg-cont')).toBe(false);
   });
 
   it("keeps Claude's badge on a reply that follows a `!` command's output in the same turn", async () => {
@@ -1211,6 +1236,270 @@ describe('chat view module', () => {
     expect(app._chatView.sendBtn.disabled).toBe(false);
     await app._chatViewSend();
     expect(app._api).toHaveBeenCalledWith('/api/sessions/s1/input', expect.anything());
+  });
+
+  describe('question cards', () => {
+    const question = (over: Record<string, unknown> = {}) => ({
+      id: 's1:1',
+      sessionId: 's1',
+      kind: 'permission',
+      question: 'Which color?',
+      tabbed: true,
+      options: [
+        { n: 1, label: 'Red', description: 'A warm, bold red.' },
+        { n: 2, label: '<img src=x onerror=alert(1)>' },
+        { n: 3, label: 'Type something.', input: true },
+      ],
+      ...over,
+    });
+
+    function showing() {
+      const loaded = loadModule();
+      loaded.app.setChatViewMode('s1', 'chat');
+      loaded.app.onChatViewActiveSession('s1');
+      return loaded;
+    }
+
+    const answers = (app: ChatApp) => app._apiJson.mock.calls.filter((c) => String(c[0]).startsWith('/api/approvals/'));
+
+    it('draws the dialog as a card in place of the terminal notice, with pane text as text', () => {
+      const { app } = showing();
+      app.pendingHooks.set('s1', new Set(['permission_prompt']));
+      app._chatViewNoteApproval(question());
+      const card = app._chatView.question;
+      expect(card.hidden).toBe(false);
+      expect(app._chatView.dialog.hidden).toBe(true);
+      expect(card.querySelector('.chat-view-question-text')?.textContent).toBe('Which color?');
+      const labels = [...card.querySelectorAll('.chat-view-question-option-label')].map((n) => n.textContent);
+      expect(labels).toEqual(['Red', '<img src=x onerror=alert(1)>', 'Type something.']);
+      expect(card.querySelector('img')).toBeNull();
+      expect(card.querySelector('.chat-view-question-option-desc')?.textContent).toBe('A warm, bold red.');
+      expect([...card.querySelectorAll('button')].map((b) => b.textContent)).toContain('Next');
+      // Send stays off while the dialog waits, and says where the answer goes.
+      expect(app._chatView.sendBtn.disabled).toBe(true);
+      // A re-capture that changed the item under the same id is drawn.
+      app._chatViewNoteApproval(question({ question: 'Which colour?' }));
+      expect(card.querySelector('.chat-view-question-text')?.textContent).toBe('Which colour?');
+    });
+
+    it('keeps the terminal notice for a dialog the card cannot answer', () => {
+      const { app } = showing();
+      app.pendingHooks.set('s1', new Set(['permission_prompt']));
+      app._chatViewNoteApproval(question({ options: undefined }));
+      expect(app._chatView.question.hidden).toBe(true);
+      expect(app._chatView.dialog.hidden).toBe(false);
+      app._chatViewNoteApproval(question({ id: 's1:2', answerInTerminal: true }));
+      expect(app._chatView.question.hidden).toBe(true);
+      expect(app._chatView.dialog.hidden).toBe(false);
+      // An idle prompt is no dialog at all.
+      app.pendingHooks.delete('s1');
+      app._chatViewNoteApproval(question({ id: 's1:3', kind: 'idle' }));
+      expect(app._chatView.question.hidden).toBe(true);
+      expect(app._chatView.dialog.hidden).toBe(true);
+    });
+
+    it('answers a click through the inbox, and waits for the next step with its buttons off', async () => {
+      vi.useFakeTimers();
+      try {
+        const { app } = showing();
+        app._chatViewNoteApproval(question());
+        const card = app._chatView.question;
+        (card.querySelector('[data-option="1"]') as HTMLButtonElement).click();
+        await vi.advanceTimersByTimeAsync(0);
+        expect(answers(app)).toEqual([
+          [
+            '/api/approvals/s1%3A1/answer',
+            { method: 'POST', body: { action: 'option', option: 1, seen: 'Which color?' } },
+          ],
+        ]);
+        const buttons = [...card.querySelectorAll('button')] as HTMLButtonElement[];
+        // Every control is off but Open terminal, the way out for what the card cannot do.
+        expect(buttons.filter((b) => !b.disabled).map((b) => b.textContent)).toEqual(['Open terminal']);
+        // The answered item leaves the inbox: the card stays while the next step is read, and a
+        // message still may not go, since the dialog may still be on screen.
+        app._chatViewDropApproval({ id: 's1:1', sessionId: 's1', kind: 'permission' });
+        expect(card.hidden).toBe(false);
+        expect(app._chatViewDialogPending('s1')).toBe(true);
+        // The next question arrives as a new item and takes the card, buttons on.
+        app._chatViewNoteApproval(question({ id: 's1:2', question: 'Which sizes?' }));
+        expect(card.querySelector('.chat-view-question-text')?.textContent).toBe('Which sizes?');
+        expect((card.querySelector('[data-option="1"]') as HTMLButtonElement).disabled).toBe(false);
+
+        // The last answer closes the dialog: with no next step, the card goes.
+        (card.querySelector('[data-option="2"]') as HTMLButtonElement).click();
+        await vi.advanceTimersByTimeAsync(0);
+        app._chatViewDropApproval({ id: 's1:2', sessionId: 's1', kind: 'permission' });
+        expect(card.hidden).toBe(false);
+        await vi.advanceTimersByTimeAsync(3000);
+        expect(card.hidden).toBe(true);
+        expect(app._chatView.dialog.hidden).toBe(true);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('opens a field for the free-text option and sends its text with the digit', async () => {
+      const { win, app } = showing();
+      app._chatViewNoteApproval(question());
+      const card = app._chatView.question;
+      const field = card.querySelector('.chat-view-question-field') as HTMLElement;
+      expect(field.hidden).toBe(true);
+      (card.querySelector('[data-option="3"]') as HTMLButtonElement).click();
+      expect(field.hidden).toBe(false);
+      expect(answers(app)).toEqual([]);
+      const input = field.querySelector('input') as HTMLInputElement;
+      input.value = '  Green ';
+      input.dispatchEvent(new win.KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+      await settle();
+      expect(answers(app)).toEqual([
+        [
+          '/api/approvals/s1%3A1/answer',
+          { method: 'POST', body: { action: 'option', option: 3, text: 'Green', seen: 'Which color?' } },
+        ],
+      ]);
+    });
+
+    it('offers Next only where there is a next tab, and Cancel sends Esc', async () => {
+      const { app } = showing();
+      app._chatViewNoteApproval(
+        question({
+          question: 'Review your answers\n● Which color?\n→ Red',
+          options: [
+            { n: 1, label: 'Submit answers' },
+            { n: 2, label: 'Cancel' },
+          ],
+        })
+      );
+      const card = app._chatView.question;
+      const buttons = () => [...card.querySelectorAll('.chat-view-question-actions button')] as HTMLButtonElement[];
+      expect(buttons().map((b) => b.textContent)).toEqual(['Back', 'Cancel', 'Open terminal']);
+      buttons()[1].click();
+      await settle();
+      expect(answers(app)).toEqual([
+        [
+          '/api/approvals/s1%3A1/answer',
+          { method: 'POST', body: { action: 'deny', seen: 'Review your answers\n● Which color?\n→ Red' } },
+        ],
+      ]);
+    });
+
+    it('says which question of how many it shows, but not on the review screen', () => {
+      const { app } = showing();
+      app._chatViewNoteApproval(question({ step: { index: 2, total: 3 } }));
+      const head = () => app._chatView.question.querySelector('.chat-view-question-head')?.textContent;
+      expect(head()).toBe('Claude asks (2/3)');
+      app._chatViewNoteApproval(question({ step: { index: 3, total: 3 } }));
+      expect(head()).toBe('Claude asks (3/3)');
+      app._chatViewNoteApproval(question({ question: 'Review your answers', step: { index: 4, total: 3 } }));
+      expect(head()).toBe('Claude asks');
+    });
+
+    it('goes back a question with Back, and offers it only in a tabbed dialog', async () => {
+      const { app } = showing();
+      app._chatViewNoteApproval(question());
+      const card = app._chatView.question;
+      const labels = () => [...card.querySelectorAll('.chat-view-question-actions button')].map((b) => b.textContent);
+      expect(labels()).toEqual(['Back', 'Next', 'Cancel', 'Open terminal']);
+      (card.querySelector('.chat-view-question-actions button') as HTMLButtonElement).click();
+      await settle();
+      expect(answers(app)).toEqual([
+        ['/api/approvals/s1%3A1/answer', { method: 'POST', body: { action: 'back', seen: 'Which color?' } }],
+      ]);
+
+      app._chatViewNoteApproval(question({ id: 's1:2', tabbed: undefined }));
+      expect(labels()).toEqual(['Cancel', 'Open terminal']);
+    });
+
+    it("shows Claude's note above the question, as text", () => {
+      const { app } = showing();
+      app._chatViewNoteApproval(question({ preface: 'I recommend <b>red</b>.' }));
+      const preface = app._chatView.question.querySelector('.chat-view-question-preface');
+      expect(preface?.textContent).toBe('I recommend <b>red</b>.');
+      expect(preface?.querySelector('b')).toBeNull();
+    });
+
+    it("does not show another session's card while this one waits for its next step", async () => {
+      vi.useFakeTimers();
+      try {
+        const { app } = showing();
+        app._chatViewNoteApproval(question());
+        (app._chatView.question.querySelector('[data-option="1"]') as HTMLButtonElement).click();
+        await vi.advanceTimersByTimeAsync(0);
+        // Session s2's card takes the shared element while s1 waits.
+        app._chatViewNoteApproval(question({ id: 's2:1', sessionId: 's2', question: 'Which fruit?' }));
+        app._chatViewRenderQuestion('s2');
+        expect(app._chatView.question.hidden).toBe(false);
+        // Back on s1 within the wait: s2's card must not show there.
+        expect(app._chatViewRenderQuestion('s1')).toBe(true);
+        expect(app._chatView.question.hidden).toBe(true);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('keeps its cards when the list fetch fails, and keeps an event newer than the list', () => {
+      const { app } = showing();
+      app._chatViewNoteApproval(question());
+      app._chatViewSeedApprovals(null, 0);
+      expect(app._chatViewQuestionItem('s1')?.id).toBe('s1:1');
+      // A list asked for before the event arrived does not hold the event's item.
+      app._chatViewSeedApprovals([], Date.now() - 1000);
+      expect(app._chatViewQuestionItem('s1')?.id).toBe('s1:1');
+      // A list asked for after the event is the truth.
+      app._chatViewSeedApprovals([], Date.now() + 1000);
+      expect(app._chatViewQuestionItem('s1')).toBeNull();
+    });
+
+    it("keeps the free-text field's Escape to itself", () => {
+      const { app, win } = showing();
+      app._chatViewNoteApproval(question());
+      (app._chatView.question.querySelector('[data-option="3"]') as HTMLButtonElement).click();
+      const input = app._chatView.question.querySelector('.chat-view-question-input') as HTMLInputElement;
+      const outer = vi.fn();
+      app._chatView.question.addEventListener('keydown', outer);
+      input.dispatchEvent(new win.KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+      expect(outer).not.toHaveBeenCalled();
+      expect((app._chatView.question.querySelector('.chat-view-question-field') as HTMLElement).hidden).toBe(true);
+    });
+
+    it('disables Back on the first question, where it has nowhere to go', () => {
+      const { app } = showing();
+      const back = () =>
+        app._chatView.question.querySelector('.chat-view-question-actions button') as HTMLButtonElement;
+      app._chatViewNoteApproval(question({ step: { index: 1, total: 2 } }));
+      expect(back().textContent).toBe('Back');
+      expect(back().disabled).toBe(true);
+      app._chatViewNoteApproval(question({ step: { index: 2, total: 2 } }));
+      expect(back().disabled).toBe(false);
+    });
+
+    it('says so and asks the server again when an answer is refused', async () => {
+      const { app } = showing();
+      app.seedApprovals = vi.fn();
+      app._apiJson.mockImplementation(async () => null);
+      app._chatViewNoteApproval(question());
+      (app._chatView.question.querySelector('[data-option="1"]') as HTMLButtonElement).click();
+      await settle();
+      expect(app.showToast).toHaveBeenCalledWith('Could not answer, the question may already be answered', 'warning');
+      expect(app.seedApprovals).toHaveBeenCalled();
+      // The card is usable again.
+      expect((app._chatView.question.querySelector('[data-option="1"]') as HTMLButtonElement).disabled).toBe(false);
+    });
+
+    it('refuses a send while the card waits, pointing to the card', async () => {
+      const { win, app } = showing();
+      app._chatViewSeedApprovals([question()]);
+      expect(app._chatView.question.hidden).toBe(false);
+      const input = app._chatView.input;
+      input.value = 'hello';
+      input.dispatchEvent(new win.Event('input'));
+      await app._chatViewSend();
+      expect(app._api).not.toHaveBeenCalled();
+      expect(app.showToast).toHaveBeenCalledWith('Answer the question from Claude first.', 'warning');
+      // Seeding again without the item clears the card.
+      app._chatViewSeedApprovals([]);
+      expect(app._chatView.question.hidden).toBe(true);
+    });
   });
 
   it('keeps the text and says why when the server refuses the message', async () => {

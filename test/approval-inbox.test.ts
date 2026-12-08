@@ -9,6 +9,10 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import {
   ApprovalInbox,
   normalizeCapturedFrame,
+  parseDialog,
+  parseQuestionStep,
+  looksLikeOpenDialog,
+  freeTextFieldOpen,
   parseDialogOptions,
   type ApprovalItem,
   type ApprovalResolvedInfo,
@@ -114,10 +118,10 @@ describe('parseDialogOptions', () => {
     expect(options?.[0].label).toBe('Yes, proceed');
   });
 
-  it('caps option labels at 120 chars', () => {
-    const long = 'x'.repeat(300);
+  it('caps option labels at 300 chars', () => {
+    const long = 'x'.repeat(500);
     const options = parseDialogOptions(`1. ${long}\n2. No`);
-    expect(options?.[0].label).toHaveLength(120);
+    expect(options?.[0].label).toHaveLength(300);
   });
 
   it('parses the AskUserQuestion shape (descriptions between options, separator before the last)', () => {
@@ -138,10 +142,10 @@ describe('normalizeCapturedFrame', () => {
     expect(normalizeCapturedFrame(raw)).toBe('red\nline2');
   });
 
-  it('keeps only the last 30 lines', () => {
-    const raw = Array.from({ length: 50 }, (_, i) => `line${i}`).join('\n');
+  it('keeps only the last 60 lines', () => {
+    const raw = Array.from({ length: 80 }, (_, i) => `line${i}`).join('\n');
     const out = normalizeCapturedFrame(raw)!;
-    expect(out.split('\n')).toHaveLength(30);
+    expect(out.split('\n')).toHaveLength(60);
     expect(out.startsWith('line20')).toBe(true);
   });
 
@@ -179,6 +183,64 @@ describe('ApprovalInbox', () => {
   afterEach(() => {
     inbox.stop();
     vi.useRealTimers();
+  });
+
+  describe('followUp (the next step of a tabbed dialog)', () => {
+    const answered = () => inbox.notePrompt({ sessionId: 's1', sessionName: 'w1', kind: 'permission' });
+
+    it('reads once more when the first read finds the next step not painted yet', () => {
+      const item = answered();
+      inbox.take(item.id);
+      const frames = ['● Working on it', LIVE_DIALOG_FRAME];
+      const capture = vi.fn(() => frames[Math.min(capture.mock.calls.length - 1, 1)]);
+      inbox.followUp(item, capture, () => false);
+      vi.advanceTimersByTime(700);
+      expect(inbox.getForSession('s1')).toBeUndefined();
+      vi.advanceTimersByTime(1400);
+      expect(inbox.getForSession('s1')?.question).toBe('Proceed?');
+    });
+
+    it("opens nothing for a numbered list in Claude's answer", () => {
+      const item = answered();
+      inbox.take(item.id);
+      inbox.followUp(
+        item,
+        () => ['Two ways:', '1. Rebase', '2. Merge'].join('\n'),
+        () => false
+      );
+      vi.advanceTimersByTime(3000);
+      expect(inbox.getForSession('s1')).toBeUndefined();
+    });
+  });
+
+  describe('noteDialogOnScreen (a dialog left open across a restart)', () => {
+    const note = (frame: string, isComposer = () => false) =>
+      inbox.noteDialogOnScreen({ sessionId: 's1', sessionName: 'w1', capture: () => frame, isComposer });
+
+    it('opens an item for a dialog on screen', () => {
+      const { pending } = collect(inbox);
+      const item = note(LIVE_DIALOG_FRAME);
+      expect(item?.kind).toBe('permission');
+      expect(item?.question).toBe('Proceed?');
+      expect(item?.options?.map((o) => o.label)).toEqual(['Yes', 'No', 'Type something.', 'Chat about this']);
+      expect(pending).toHaveLength(1);
+    });
+
+    it("opens none for a numbered list in Claude's answer", () => {
+      const answer = ['Two ways:', '1. Rebase', '2. Merge', '', '❯ ', '? for shortcuts'].join('\n');
+      expect(note(answer)).toBeUndefined();
+      // Even with a selection mark, a frame without the dialog footer is no dialog.
+      expect(note(['❯ 1. Rebase', '  2. Merge'].join('\n'))).toBeUndefined();
+      expect(note(LIVE_DIALOG_FRAME, () => true)).toBeUndefined();
+      expect(inbox.listPending()).toHaveLength(0);
+    });
+
+    it('opens none while Claude works, or when the session has an item already', () => {
+      expect(note(WORKING_FRAME)).toBeUndefined();
+      const first = inbox.notePrompt({ sessionId: 's1', sessionName: 'w1', kind: 'permission' });
+      expect(note(LIVE_DIALOG_FRAME)).toBeUndefined();
+      expect(inbox.getForSession('s1')?.id).toBe(first.id);
+    });
   });
 
   it('notePrompt creates a pending item with parsed options and emits onPending', () => {
@@ -604,5 +666,211 @@ describe('ApprovalInbox', () => {
     inbox.stop();
     expect(inbox.listPending()).toHaveLength(0);
     expect(resolved).toHaveLength(0);
+  });
+});
+
+describe('parseDialog in a narrow pane', () => {
+  // Claude Code 2.1.337 at 70 columns: option 1's label wraps onto a second row indented like
+  // its description, and the description takes four more rows. Colours as drawn: the selected
+  // label in 153, the numbers and descriptions in 246, an unselected label in the default.
+  const grey = (text: string) => `\x1b[38;5;246m${text}\x1b[39m`;
+  const ROWS = [
+    ' ☐ Plan',
+    'Which deployment plan should we follow for the next release?',
+    `\x1b[38;5;153m❯\x1b[39m ${grey('1.')} \x1b[38;5;153mCommit everything now and push the branch to the fork, then open`,
+    '\x1b[39m     \x1b[38;5;153ma draft pull request for review\x1b[39m',
+    `     ${grey('This option commits all the uncommitted work on the branch, ')}`,
+    `     ${grey('pushes it to the fork on GitHub, and opens a draft pull request ')}`,
+    `     ${grey('so the maintainer can look at it before it is marked ready for ')}`,
+    `     ${grey('review.')}`,
+    `  ${grey('2.')} Wait`,
+    `     ${grey('Keep the branch uncommitted while you try the card in daily use ')}`,
+    `     ${grey('for a few more days, then decide.')}`,
+    `  ${grey('3.')} Type something.`,
+    '─'.repeat(70),
+    `  ${grey('4.')} Chat about this`,
+    'Enter to select · ↑/↓ to navigate · Esc to cancel',
+  ];
+  const raw = ROWS.join('\n');
+
+  it('keeps a wrapped label whole and every description row', () => {
+    const dialog = parseDialog(normalizeCapturedFrame(raw), raw)!;
+    expect(dialog.options.map((o) => o.n)).toEqual([1, 2, 3, 4]);
+    expect(dialog.options[0]).toEqual({
+      n: 1,
+      label: 'Commit everything now and push the branch to the fork, then open a draft pull request for review',
+      description:
+        'This option commits all the uncommitted work on the branch, pushes it to the fork on GitHub, and opens a draft pull request so the maintainer can look at it before it is marked ready for review.',
+    });
+    expect(dialog.options[1].description).toBe(
+      'Keep the branch uncommitted while you try the card in daily use for a few more days, then decide.'
+    );
+  });
+
+  it('still finds every option in a plain frame, with the wrapped rows as description', () => {
+    const dialog = parseDialog(normalizeCapturedFrame(raw))!;
+    expect(dialog.options.map((o) => o.label)).toEqual([
+      'Commit everything now and push the branch to the fork, then open',
+      'Wait',
+      'Type something.',
+      'Chat about this',
+    ]);
+    expect(dialog.options[0].description?.startsWith('a draft pull request for review This option')).toBe(true);
+  });
+
+  it("reads Claude's note right above the dialog, without Claude Code's summary tag", () => {
+    const frame = [
+      "● Answered Claude's questions:",
+      '  ⎿  · Which way? → Why not the first?',
+      '● I recommend failing the write, since every backend then',
+      '  agrees. The audit service already rejects such ranges. · summary',
+      '─'.repeat(40),
+      ' ☐ Bad ranges',
+      'How should docdb treat it?',
+      '❯ 1. Fail the write',
+      '  2. Never match it',
+      'Enter to select · ↑/↓ to navigate · Esc to cancel',
+    ];
+    expect(parseDialog(frame.join('\n'))!.preface).toBe(
+      'I recommend failing the write, since every backend then agrees. The audit service already rejects such ranges.'
+    );
+    // A tool call or Claude Code's record of the answers is no note.
+    const tool = ['● Bash(go test ./...)', '  ⎿  ok', ...frame.slice(4)];
+    expect(parseDialog(tool.join('\n'))!.preface).toBeUndefined();
+    expect(parseDialog(frame.slice(0, 2).concat(frame.slice(4)).join('\n'))!.preface).toBeUndefined();
+  });
+
+  it("drops the bar Claude Code draws in front of a question's lines", () => {
+    const frame = [
+      '│ Should the chat view hide the line',
+      '│ when Esc closes a dialog?',
+      '',
+      '❯ 1. Hide it',
+      '  2. Leave it',
+    ];
+    expect(parseDialog(frame.join('\n'))!.question).toBe(
+      'Should the chat view hide the line\nwhen Esc closes a dialog?'
+    );
+  });
+});
+
+describe('looksLikeOpenDialog and freeTextFieldOpen', () => {
+  it("takes a dialog's footer, or the review screen's arrow tab row, as a dialog", () => {
+    expect(looksLikeOpenDialog(LIVE_DIALOG_FRAME)).toBe(true);
+    // Measured on 2.1.337: the review screen draws no footer.
+    const review = ['←  ☒ Color  ☒ Size  ✔ Submit  →', 'Review your answers', '❯ 1. Submit answers', '  2. Cancel'];
+    expect(looksLikeOpenDialog(review.join('\n'))).toBe(true);
+    expect(looksLikeOpenDialog(['❯ 1. Rebase', '  2. Merge'].join('\n'))).toBe(false);
+    expect(looksLikeOpenDialog(['1. Rebase', '2. Merge', 'Esc to cancel'].join('\n'))).toBe(false);
+  });
+
+  it('sees the free-text field open once its option holds the selection', () => {
+    expect(freeTextFieldOpen(LIVE_DIALOG_FRAME, 3)).toBe(false);
+    const open = LIVE_DIALOG_FRAME.replace('❯ 1. Yes', '  1. Yes').replace('  3. Type', '❯ 3. Type');
+    expect(freeTextFieldOpen(open, 3)).toBe(true);
+    expect(freeTextFieldOpen(null, 3)).toBe(false);
+  });
+});
+
+describe('parseQuestionStep', () => {
+  // The tab row as Claude Code 2.1.337 draws it: the current tab has a background colour.
+  const row = (current: number) => {
+    const tabs = ['☐ Color', '☐ Size', '☐ Shape', '✔ Submit'];
+    const drawn = tabs.map((tab, i) =>
+      i === current ? `\x1b[38;5;16m\x1b[48;5;153m ${tab} \x1b[39m\x1b[49m` : ` ${tab} `
+    );
+    return `\x1b[1;1H\x1b[38;5;246m← ${drawn.join('')} →\x1b[2;1H  Which color?`;
+  };
+
+  it('reads the highlighted question and the question count', () => {
+    expect(parseQuestionStep(row(0))).toEqual({ index: 1, total: 3 });
+    expect(parseQuestionStep(row(2))).toEqual({ index: 3, total: 3 });
+  });
+
+  it('puts the review screen after the last question', () => {
+    expect(parseQuestionStep(row(3))).toEqual({ index: 4, total: 3 });
+  });
+
+  it('reads nothing from a plain frame or a frame without tabs', () => {
+    expect(parseQuestionStep('←  ☐ Color  ☐ Size  ✔ Submit  →')).toBeUndefined();
+    expect(parseQuestionStep('\x1b[48;5;153m ❯ 1. Yes\x1b[49m')).toBeUndefined();
+    expect(parseQuestionStep(null)).toBeUndefined();
+  });
+});
+
+describe('parseDialog: what a question card needs', () => {
+  it('reads the review screen of a tabbed question as its own step', () => {
+    const frame = [
+      '────────────────────────────────────────',
+      '←  ☒ Color  ☒ Sizes  ✔ Submit  →',
+      'Review your answers',
+      ' ● Which color?',
+      '   → Green',
+      ' ● Which sizes?',
+      '   → Small, Large',
+      '❯ 1. Submit answers',
+      '  2. Cancel',
+      '──────────────────────────────── qtest ─',
+    ].join('\n');
+    expect(parseDialog(frame)).toEqual({
+      question: 'Review your answers\n● Which color?\n→ Green\n● Which sizes?\n→ Small, Large',
+      tabbed: true,
+      options: [
+        { n: 1, label: 'Submit answers' },
+        { n: 2, label: 'Cancel' },
+      ],
+    });
+  });
+
+  it('marks a single question, whose tab row has no arrows, as untabbed', () => {
+    const frame = [
+      '────────────────────────────────────────',
+      ' ☐ Fruit',
+      'Which fruit?',
+      '❯ 1. Apple',
+      '     A crisp, sweet apple.',
+      '  2. Pear',
+      '  3. Type something.',
+      '────────────────────────────────────────',
+      '  4. Chat about this',
+      'Enter to select · ↑/↓ to navigate · Esc to cancel',
+    ].join('\n');
+    const dialog = parseDialog(frame);
+    expect(dialog?.tabbed).toBe(false);
+    expect(dialog?.question).toBe('Which fruit?');
+    expect(dialog?.options[0].description).toBe('A crisp, sweet apple.');
+    // The footer sits at column 0, under the last option's own column, so it is no description.
+    expect(dialog?.options[3]).toEqual({ n: 4, label: 'Chat about this' });
+  });
+
+  it("takes a permission prompt's tool and command as its question", () => {
+    const frame = [
+      '────────────────────────────────────────',
+      ' Bash command',
+      '',
+      '   rm -rf node_modules',
+      '   Remove the installed packages',
+      '',
+      ' Do you want to proceed?',
+      ' ❯ 1. Yes',
+      '   2. No, and tell Claude what to do differently (esc)',
+    ].join('\n');
+    expect(parseDialog(frame)).toEqual({
+      question: 'Bash command\nrm -rf node_modules\nRemove the installed packages\nDo you want to proceed?',
+      tabbed: false,
+      options: [
+        { n: 1, label: 'Yes' },
+        { n: 2, label: 'No, and tell Claude what to do differently (esc)' },
+      ],
+    });
+  });
+
+  it('leaves parseDialogOptions answering with digits and labels only', () => {
+    const frame = ['Which sizes?', '❯ 1. [✔] Small', '     The small size.', '  2. [ ] Large'].join('\n');
+    expect(parseDialogOptions(frame)).toEqual([
+      { n: 1, label: '[✔] Small' },
+      { n: 2, label: '[ ] Large' },
+    ]);
+    expect(parseDialog(frame)?.options[0]).toMatchObject({ checked: true, description: 'The small size.' });
   });
 });

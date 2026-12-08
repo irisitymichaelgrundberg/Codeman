@@ -128,7 +128,7 @@ import {
   attachSessionListeners,
   detachSessionListeners,
 } from './session-listener-wiring.js';
-import { sessionWaits } from './session-wait-registry.js';
+import { sessionWaits, hooksAvailableForMode, sessionHookOptions } from './session-wait-registry.js';
 import { intentStore } from '../intent-store.js';
 import { agentInbox } from './agent-inbox.js';
 import { agentInboxPersistence } from './agent-inbox-persistence.js';
@@ -142,7 +142,7 @@ import { GitFetchScheduler } from '../git-fetch-scheduler.js';
 import { probePathKind } from '../utils/bounded-path-probe.js';
 import { defaultDockerWorkspaces } from './routes/git-status-routes.js';
 import { guardSessionConfigDirHome } from './routes/session-routes.js';
-import { composerIsEmpty, plainFrame } from '../session-submit-verifier.js';
+import { composerIsEmpty, composerOnScreen, plainFrame } from '../session-submit-verifier.js';
 import { detectUsageLimitPause } from '../usage-limit-patterns.js';
 import { EditHistorySync, remoteTranscriptIds } from './edit-history-sync.js';
 import { EditHistoryStore } from '../edit-history-store.js';
@@ -2012,6 +2012,7 @@ export class WebServer extends EventEmitter {
     }
     sessionWaits.notifySignal(sessionId, 'exit');
     sessionWaits.cancelAll(sessionId);
+    approvalInbox.cancelFollowUps(sessionId);
     approvalInbox.resolveForSession(sessionId, 'session_ended');
     // Wake state goes with the session on EVERY cleanup path (delete routes, the cron
     // and admin paths, scheduled-run teardown, error paths) — that is why it lives here
@@ -3630,6 +3631,7 @@ export class WebServer extends EventEmitter {
       if (restoredMail > 0) console.log(`[AgentInbox] restored ${restoredMail} pending message(s)`);
       const restored = await this.restoreMuxSessions();
       await this.finalizeRestoredState(restored);
+      this.noteRestoredDialogs();
       void this.discordBridge
         .release()
         .then(async () => {
@@ -4220,6 +4222,7 @@ export class WebServer extends EventEmitter {
     folderGrants.clearSession(sessionId);
     sessionWaits.notifySignal(sessionId, 'exit');
     sessionWaits.cancelAll(sessionId);
+    approvalInbox.cancelFollowUps(sessionId);
     approvalInbox.resolveForSession(sessionId, 'session_ended');
 
     // --- the inverse of the construction itself ---
@@ -4641,6 +4644,30 @@ export class WebServer extends EventEmitter {
     } catch (err) {
       console.error('[Server] Failed to restore mux sessions:', err);
       return false;
+    }
+  }
+
+  /**
+   * Give each restored session's open dialog its item again. The Approvals Inbox lives in
+   * memory and Claude Code fires its hook only when a dialog opens, so a question left open
+   * across a restart would otherwise show in the terminal alone. Only sessions whose dialogs
+   * the inbox can answer: the same gate as the hook route, minus supervised hooks.
+   */
+  private noteRestoredDialogs(): void {
+    for (const session of this.sessions.values()) {
+      const cli = getCli(session.mode);
+      if (!hooksAvailableForMode(session.mode, sessionHookOptions(session))) continue;
+      if (cli?.capabilities.hooks === 'supervised') continue;
+      // A pane whose agent exited keeps its last frame (`remain-on-exit`), dialog included, and
+      // no key reaches it.
+      if (!session.muxName || this.mux.isPaneDead(session.muxName)) continue;
+      const glyph = cli?.capabilities.workDetect?.promptGlyph ?? '';
+      approvalInbox.noteDialogOnScreen({
+        sessionId: session.id,
+        sessionName: session.name,
+        capture: () => (session.muxName ? (this.mux.capturePaneBuffer?.(session.muxName) ?? null) : null),
+        isComposer: (frame) => composerOnScreen(frame, glyph),
+      });
     }
   }
 

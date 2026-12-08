@@ -46,7 +46,11 @@ Object.assign(CodemanApp.prototype, {
     // the live SSE event, the reloaded-elsewhere tab showed a plain green
     // dot). Only populating `this.approvals` (bell/drawer/answer strips) stays
     // behind the setting.
+    const startedAt = Date.now();
     const data = await this._apiJson('/api/approvals');
+    // The chat view answers dialogs in its own cards whatever the inbox setting says. A failed
+    // fetch hands it nothing, so its cards stay as they are.
+    this._chatViewSeedApprovals?.(data ? data.approvals || [] : null, startedAt);
     const inboxOn = this.approvalsInboxEnabled();
     for (const item of (data && data.approvals) || []) {
       if (inboxOn) this.approvals.set(item.id, item);
@@ -65,6 +69,11 @@ Object.assign(CodemanApp.prototype, {
 
   _onApprovalPending(item) {
     if (!item || !item.id) return;
+    this._chatViewNoteApproval?.(item);
+    // An item the server opened without a hook (a dialog's next step, a dialog found on screen
+    // at boot) arms the tab alert the hook would have armed. Idempotent for hook items.
+    if (item.kind !== 'idle' && !item.acknowledgedAt)
+      this.setPendingHook(item.sessionId, approvalKindToHook(item.kind));
     if (!this.approvals) this.approvals = new Map();
     // One active item per session (server invariant): drop any stale sibling.
     for (const [id, existing] of this.approvals) {
@@ -76,6 +85,7 @@ Object.assign(CodemanApp.prototype, {
 
   _onApprovalUpdated(item) {
     if (!item || !item.id) return;
+    this._chatViewNoteApproval?.(item);
     // Acknowledged elsewhere (this user opened the session on another device):
     // spend the tab alert UNCONDITIONALLY, for the same reason
     // _onApprovalResolved does: with the inbox setting OFF the item was never
@@ -89,6 +99,7 @@ Object.assign(CodemanApp.prototype, {
 
   _onApprovalResolved(info) {
     if (!info || !info.id) return;
+    this._chatViewDropApproval?.(info);
     // Clear the matching tab alert UNCONDITIONALLY: the inbox resolves on more
     // signals than the hook handlers do (superseded, expired, answered from
     // another device), clearPendingHooks is a no-op when nothing is set, and

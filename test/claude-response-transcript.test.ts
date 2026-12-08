@@ -88,6 +88,65 @@ describe('ClaudeResponseParser', () => {
     expect(parser.result().messages).toHaveLength(1);
     expect(copy.result().messages).toHaveLength(2);
   });
+
+  it("draws an AskUserQuestion's answers as the user's message, in the order asked", () => {
+    // The result row as Claude Code 2.1.337 writes it.
+    const answered = JSON.stringify({
+      type: 'user',
+      timestamp: '2026-12-07T10:00:02Z',
+      message: { content: [{ type: 'tool_result', tool_use_id: 'q', content: 'Your questions have been answered' }] },
+      toolUseResult: {
+        questions: [{ question: 'Which color?' }, { question: 'Which size?' }, { question: 'Which shape?' }],
+        answers: { 'Which size?': 'Small', 'Which color?': 'Red' },
+      },
+    });
+    const { messages } = parseClaudeResponseTranscript(
+      [user('ask me'), toolUse(), answered, assistant('Red and small.'), toolResult()].join('\n')
+    );
+    expect(messages.map((m) => [m.role, m.text, m.turn])).toEqual([
+      ['user', 'ask me', 1],
+      ['user', 'Which color? → Red\nWhich size? → Small', 1],
+      ['assistant', 'Red and small.', 1],
+    ]);
+  });
+
+  it("makes Claude Code's interrupt line a notice, not the user's message", () => {
+    const { messages } = parseClaudeResponseTranscript(
+      [user('ask me'), user('[Request interrupted by user for tool use]'), assistant('Asking again.')].join('\n')
+    );
+    expect(messages.map((m) => [m.role, m.text, m.interrupted ?? false])).toEqual([
+      ['user', 'ask me', false],
+      ['assistant', 'Request interrupted by user for tool use', true],
+      ['assistant', 'Asking again.', false],
+    ]);
+  });
+
+  it('keeps the answers in the turn that asked, so Claude text before the question stays in it', () => {
+    const answered = JSON.stringify({
+      type: 'user',
+      message: { content: [{ type: 'tool_result', tool_use_id: 'q', content: 'answered' }] },
+      toolUseResult: { questions: [{ question: 'Which color?' }], answers: { 'Which color?': 'Red' } },
+    });
+    const { messages } = parseClaudeResponseTranscript(
+      [user('plan it'), assistant('Two options exist.'), toolUse(), answered, assistant('Red it is.')].join('\n')
+    );
+    expect(messages.map((m) => [m.role, m.text, m.turn])).toEqual([
+      ['user', 'plan it', 1],
+      ['assistant', 'Two options exist.', 1],
+      ['user', 'Which color? → Red', 1],
+      ['assistant', 'Red it is.', 1],
+    ]);
+  });
+
+  it('draws nothing for a declined question or a plain tool result', () => {
+    const declined = JSON.stringify({
+      type: 'user',
+      message: { content: [{ type: 'tool_result', tool_use_id: 'q', content: 'declined', is_error: true }] },
+      toolUseResult: 'Error: The user declined to answer',
+    });
+    const { messages } = parseClaudeResponseTranscript([user('ask me'), declined, toolResult()].join('\n'));
+    expect(messages.map((m) => m.text)).toEqual(['ask me']);
+  });
 });
 
 describe('ClaudeTranscriptReader', () => {

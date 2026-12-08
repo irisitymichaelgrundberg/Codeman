@@ -1402,9 +1402,12 @@ export const HookEventSchema = z.object({
  */
 export const ApprovalAnswerSchema = z
   .object({
-    action: z.enum(['approve', 'deny', 'option', 'text']),
+    action: z.enum(['approve', 'deny', 'option', 'text', 'next', 'back']),
     option: z.number().int().min(1).max(9).optional(),
     text: z.string().min(1).max(4000).optional(),
+    // The question text the client showed. When the pane shows another question now, the answer
+    // is refused, so a click on a card that went stale never answers the next question.
+    seen: z.string().max(4000).optional(),
   })
   .strict();
 

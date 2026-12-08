@@ -23,8 +23,10 @@
  *   presses Enter and re-presses it while the prompt still sits in Claude's composer. The
  *   browser's WebSocket path writes raw bytes and arms no such check. A `clientId` of this page
  *   load and a sequence number make a retried request apply once.
- * - A dialog in the pane (permission, question, plan approval) shows as a notice with a button
- *   that switches to the terminal, where it is answered.
+ * - A dialog in the pane (permission, question, plan approval) whose options the Approvals Inbox
+ *   parsed shows as a card that answers it through `POST /api/approvals/:id/answer`, one step of
+ *   the dialog at a time. Any other dialog shows as a notice with a button that switches to the
+ *   terminal, where it is answered.
  *
  * Messages are model and user text: they go through the Response Viewer's sanitising markdown
  * pipeline (`_buildResponseViewerMessage`), and everything else is set with `textContent`.
@@ -76,6 +78,10 @@ const CHAT_VIEW_IDLE_GRACE_MS = 2000;
 // asked for one.
 const CHAT_VIEW_DRAFT_RECHECK_MS = 2500;
 
+// How long a question card waits, after an answer, for the dialog's next step before it goes. The
+// server looks for that step 700 ms after the keys went out (FOLLOW_UP_DELAY_MS in
+// approval-inbox.ts), and the card stays meanwhile so it does not blink between two questions.
+const CHAT_VIEW_QUESTION_SETTLE_MS = 2500;
 // How long after a slash command the chat view looks for a dialog in its pane. Claude Code draws
 // some (the trust question `/add-dir` asks about a new folder) in the composer's place, with no hook.
 const CHAT_VIEW_SCREEN_CHECK_MS = 1500;
@@ -267,6 +273,14 @@ Object.assign(CodemanApp.prototype, {
     });
     dialog.append(dialogText, dialogBtn);
 
+    // A question or permission dialog in the pane, drawn as a card the user answers here
+    // (`_chatViewRenderQuestion`). The notice above stays for a dialog the card cannot show.
+    const question = document.createElement('div');
+    question.className = 'chat-view-question';
+    question.setAttribute('role', 'group');
+    question.setAttribute('data-i18n-skip', '');
+    question.hidden = true;
+
     // Text typed in Claude's composer but never sent (SessionState.composerDraft). The transcript
     // never holds it, so without this notice the chat view looks empty while the terminal shows it.
     const draft = document.createElement('div');
@@ -384,7 +398,7 @@ Object.assign(CodemanApp.prototype, {
     statusline.className = 'chat-view-statusline';
     statusline.setAttribute('data-i18n-skip', '');
     statusline.hidden = true;
-    root.append(scroller, draft, dialog, composer, statusline);
+    root.append(scroller, draft, question, dialog, composer, statusline);
     wrap.append(root, toggle);
 
     input.addEventListener('keydown', (ev) => {
@@ -516,6 +530,10 @@ Object.assign(CodemanApp.prototype, {
       thread,
       empty,
       dialog,
+      question,
+      // What the card shows now (item id and content), so an unchanged item is not drawn again.
+      questionItemId: null,
+      questionBusy: null,
       draft,
       draftText,
       draftClear,
@@ -844,6 +862,7 @@ Object.assign(CodemanApp.prototype, {
     this._chatViewDrafts().delete(sessionId);
     this._chatViewPickerSessions?.delete(sessionId);
     this._chatViewScreenDialogs?.delete(sessionId);
+    this._chatViewApprovals?.delete(sessionId);
     this._chatViewComposerPids?.delete(sessionId);
     this._chatViewClearedAfter?.delete(sessionId);
     this._chatViewTools?.delete(sessionId);
@@ -979,7 +998,10 @@ Object.assign(CodemanApp.prototype, {
    * option.
    */
   _chatViewDialogPending(sessionId) {
+    // Between an answer and the next step's item, the dialog may still be on screen.
+    if (this._chatView?.questionBusy?.sessionId === sessionId) return true;
     if (this._chatViewScreenDialogs?.has(sessionId)) return true;
+    if (this._chatViewApprovals?.has(sessionId)) return true;
     const hooks = this.pendingHooks?.get(sessionId);
     return !!hooks && (hooks.has('permission_prompt') || hooks.has('elicitation_dialog'));
   },
@@ -987,8 +1009,258 @@ Object.assign(CodemanApp.prototype, {
   _chatViewSyncDialog(sessionId) {
     const view = this._chatView;
     if (!view) return;
-    view.dialog.hidden = !this._chatViewDialogPending(sessionId);
+    const card = this._chatViewRenderQuestion(sessionId);
+    view.dialog.hidden = card || !this._chatViewDialogPending(sessionId);
     this._chatViewSyncDraft(sessionId);
+  },
+
+  // ─── Question cards ──────────────────────────────────────────
+
+  /**
+   * Pending Approvals Inbox items by session, for the cards. The inbox store runs whatever the
+   * inbox setting says, but `this.approvals` fills only while the setting is on, so the chat view
+   * keeps its own copy from the same events (approvals-ui.js calls these three methods).
+   * Idle prompts are not dialogs and are left out.
+   */
+  /**
+   * Replace the items with the server's list, fetched from `startedAt` on. An event that arrived
+   * while the list was on its way is newer than the list, so its session keeps what the event
+   * left. A failed fetch passes no list (`null`), and everything stays as it is.
+   */
+  _chatViewSeedApprovals(items, startedAt = 0) {
+    if (!Array.isArray(items)) return;
+    const live = this._chatViewApprovals || new Map();
+    const seeded = new Map();
+    for (const item of items) if (item && item.kind !== 'idle') seeded.set(item.sessionId, item);
+    for (const [sessionId, at] of this._chatViewApprovalTouched || []) {
+      if (at < startedAt) continue;
+      if (live.has(sessionId)) seeded.set(sessionId, live.get(sessionId));
+      else seeded.delete(sessionId);
+    }
+    this._chatViewApprovals = seeded;
+    if (this._chatView?.sessionId && this._chatViewShowing()) this.onChatViewHooksChanged(this._chatView.sessionId);
+  },
+
+  /** Remember when an event last changed a session's item, for {@link _chatViewSeedApprovals}. */
+  _chatViewTouchApproval(sessionId) {
+    if (!this._chatViewApprovalTouched) this._chatViewApprovalTouched = new Map();
+    this._chatViewApprovalTouched.set(sessionId, Date.now());
+  },
+
+  _chatViewNoteApproval(item) {
+    if (!item?.id || !item.sessionId) return;
+    if (!this._chatViewApprovals) this._chatViewApprovals = new Map();
+    if (item.kind === 'idle') this._chatViewApprovals.delete(item.sessionId);
+    else this._chatViewApprovals.set(item.sessionId, item);
+    this._chatViewTouchApproval(item.sessionId);
+    this.onChatViewHooksChanged(item.sessionId);
+  },
+
+  _chatViewDropApproval(info) {
+    if (!info?.sessionId || this._chatViewApprovals?.get(info.sessionId)?.id !== info.id) return;
+    this._chatViewApprovals.delete(info.sessionId);
+    this._chatViewTouchApproval(info.sessionId);
+    this.onChatViewHooksChanged(info.sessionId);
+  },
+
+  /**
+   * The item a card can stand in for: a dialog whose options the server parsed, in a session
+   * whose keys Codeman can verify. Anything else keeps the notice that points to the terminal.
+   */
+  _chatViewQuestionItem(sessionId) {
+    const item = this._chatViewApprovals?.get(sessionId);
+    if (!item || item.kind === 'idle' || item.answerInTerminal || !item.options?.length) return null;
+    return item;
+  },
+
+  /**
+   * Draw the card for the session's dialog, or hide it, and say whether it shows. After an
+   * answer the card stays, with its buttons off, until the dialog's next step arrives as a new
+   * item or CHAT_VIEW_QUESTION_SETTLE_MS pass: the server reads the pane for that step a moment
+   * after the keys went out, and the card should not blink away and back between two questions.
+   */
+  _chatViewRenderQuestion(sessionId) {
+    const view = this._chatView;
+    if (!view) return false;
+    const item = this._chatViewQuestionItem(sessionId);
+    const busy = view.questionBusy?.sessionId === sessionId ? view.questionBusy : null;
+    if (busy && item && item.id !== busy.itemId) {
+      clearTimeout(busy.timer);
+      view.questionBusy = null;
+    } else if (busy) {
+      // The card element is shared: after a switch it may hold another session's card, whose
+      // buttons would answer that session. Show it only when it is this session's.
+      view.question.hidden = view.questionSessionId !== sessionId;
+      return true;
+    }
+    if (!item) {
+      view.question.hidden = true;
+      view.questionItemId = null;
+      view.questionSessionId = null;
+      view.question.replaceChildren();
+      return false;
+    }
+    view.question.hidden = false;
+    // The same content drawn again would throw away text typed into its field. A re-capture can
+    // change an item's content under the same id, and that is drawn.
+    const drawn = JSON.stringify([item.id, item.preface, item.question, item.tabbed, item.step, item.options]);
+    if (view.questionItemId === drawn && view.question.childElementCount) return true;
+    view.questionItemId = drawn;
+    view.questionSessionId = sessionId;
+    view.question.replaceChildren(...this._chatViewQuestionNodes(item));
+    return true;
+  },
+
+  /** The card's content. Every string from the pane goes in as text, never as markup. */
+  _chatViewQuestionNodes(item) {
+    const agent = this._getResponseViewerAgentLabel?.() || 'Claude';
+    const el = (tag, className, text) => {
+      const node = document.createElement(tag);
+      if (className) node.className = className;
+      if (text !== undefined) node.textContent = text;
+      return node;
+    };
+    const button = (className, text, onClick) => {
+      const btn = el('button', className, text);
+      btn.type = 'button';
+      btn.addEventListener('click', onClick);
+      return btn;
+    };
+    const head = el(
+      'div',
+      'chat-view-question-head',
+      item.tabbed || !item.toolName
+        ? this._chatViewT('{agent} asks', { agent })
+        : this._chatViewT('{agent} asks to use {tool}', { agent, tool: item.toolName })
+    );
+    // A tabbed dialog says which question it shows. The review screen comes after the last
+    // question and says so itself, so it gets no counter.
+    const step = item.step;
+    if (step && step.index <= step.total) head.textContent += ` (${step.index}/${step.total})`;
+    this._chatView.question.setAttribute('aria-label', head.textContent);
+    const nodes = [head];
+    // Claude's note right above the dialog, such as why it asks again. Claude Code can draw it
+    // before the transcript holds it, so the thread may not show it yet.
+    if (item.preface) nodes.push(el('div', 'chat-view-question-preface', item.preface));
+    const text = item.question || [item.toolName, item.toolSummary].filter(Boolean).join(': ') || item.message;
+    if (text) nodes.push(el('div', 'chat-view-question-text', text));
+
+    const list = el('div', 'chat-view-question-options');
+    const field = el('div', 'chat-view-question-field');
+    field.hidden = true;
+    const input = el('input', 'chat-view-question-input');
+    input.type = 'text';
+    input.maxLength = 4000;
+    let fieldOption = null;
+    const sendField = () => {
+      const value = input.value.replace(/[\r\n]+/g, ' ').trim();
+      if (!value || !fieldOption) return;
+      this._chatViewAnswerQuestion(item, { action: 'option', option: fieldOption, text: value });
+    };
+    input.addEventListener('keydown', (event) => {
+      if (event.key === 'Enter' && !event.isComposing) {
+        event.preventDefault();
+        sendField();
+      } else if (event.key === 'Escape') {
+        // The field's Escape only closes the field, not the panels behind the chat view.
+        event.preventDefault();
+        event.stopPropagation();
+        field.hidden = true;
+      }
+    });
+    field.append(input, button('chat-view-btn chat-view-btn-primary', this._chatViewT('Send'), sendField));
+
+    for (const option of item.options) {
+      const label = String(option.label || '').replace(/^\[[ ✔✓xX]\]\s*/, '');
+      const btn = button('chat-view-question-option', '', () => {
+        if (option.input) {
+          fieldOption = option.n;
+          input.placeholder = label;
+          field.hidden = false;
+          input.focus();
+          return;
+        }
+        this._chatViewAnswerQuestion(item, { action: 'option', option: option.n });
+      });
+      btn.dataset.option = String(option.n);
+      if (option.checked !== undefined) {
+        btn.setAttribute('aria-pressed', String(option.checked));
+        btn.classList.toggle('chat-view-question-option-checked', option.checked);
+      }
+      const main = el('span', 'chat-view-question-option-main');
+      main.append(
+        el(
+          'span',
+          'chat-view-question-option-n',
+          option.checked === undefined ? `${option.n}` : option.checked ? '☑' : '☐'
+        ),
+        el('span', 'chat-view-question-option-label', label)
+      );
+      btn.append(main);
+      if (option.description) btn.append(el('span', 'chat-view-question-option-desc', option.description));
+      list.append(btn);
+    }
+    nodes.push(list, field);
+
+    const actions = el('div', 'chat-view-question-actions');
+    // The Left arrow goes back one question, so a skipped or wrong answer can be changed.
+    if (item.tabbed) {
+      const back = button('chat-view-btn', this._chatViewT('Back'), () =>
+        this._chatViewAnswerQuestion(item, { action: 'back' })
+      );
+      // The first question has nothing before it. Without a known step, Back stays usable.
+      back.disabled = item.step?.index === 1;
+      actions.append(back);
+    }
+    // Claude Code's review screen is the last tab, so the Right arrow has nowhere to go there.
+    if (item.tabbed && !/^Review your answers/.test(item.question || '')) {
+      actions.append(
+        button('chat-view-btn', this._chatViewT('Next'), () => this._chatViewAnswerQuestion(item, { action: 'next' }))
+      );
+    }
+    actions.append(
+      button('chat-view-btn', this._chatViewT('Cancel'), () => this._chatViewAnswerQuestion(item, { action: 'deny' })),
+      button('chat-view-btn chat-view-btn-link', this._chatViewT('Open terminal'), () => {
+        this.setChatViewMode(item.sessionId, 'terminal');
+        this.terminal?.focus?.();
+      })
+    );
+    nodes.push(actions);
+    return nodes;
+  },
+
+  /**
+   * Answer the dialog through the Approvals Inbox (`POST /api/approvals/:id/answer`). The server
+   * reads the pane again before it types, so an answer to a dialog already answered elsewhere is
+   * refused, and the card then shows what the server holds now.
+   */
+  async _chatViewAnswerQuestion(item, body) {
+    const view = this._chatView;
+    if (!view || view.questionBusy?.sessionId === item.sessionId) return;
+    // Open terminal stays usable: it is the way out for anything the card cannot do.
+    for (const control of view.question.querySelectorAll('button, input')) {
+      if (!control.classList.contains('chat-view-btn-link')) control.disabled = true;
+    }
+    const busy = { sessionId: item.sessionId, itemId: item.id, timer: null };
+    view.questionBusy = busy;
+    const settle = () => {
+      if (view.questionBusy !== busy) return;
+      view.questionBusy = null;
+      view.questionItemId = null;
+      this.onChatViewHooksChanged(item.sessionId);
+    };
+    // The question shown goes along, so a card that went stale cannot answer the next question.
+    const data = await this._apiJson(`/api/approvals/${encodeURIComponent(item.id)}/answer`, {
+      method: 'POST',
+      body: item.question === undefined ? body : { ...body, seen: item.question },
+    });
+    if (!data) {
+      this.showToast?.(this._chatViewT('Could not answer, the question may already be answered'), 'warning');
+      settle();
+      this.seedApprovals?.();
+      return;
+    }
+    if (view.questionBusy === busy) busy.timer = setTimeout(settle, CHAT_VIEW_QUESTION_SETTLE_MS);
   },
 
   // ─── Unsent text in Claude's composer ────────────────────────
@@ -1341,12 +1613,13 @@ Object.assign(CodemanApp.prototype, {
       const msg = messages[i];
       const previous = i > 0 ? messages[i - 1] : null;
       // Same rule as the Response Viewer's full view: one badge per speaker per turn. A `!`
-      // command's output and a compaction divider carry no badge, so a reply after either
-      // still shows Claude's.
+      // command's output and a compaction or interruption divider carry no badge, so a reply
+      // after one still shows Claude's.
       const continuation =
         !!previous &&
         !previous.shellOutput &&
         !previous.compaction &&
+        !previous.interrupted &&
         previous.role === msg.role &&
         typeof msg.turn === 'number' &&
         previous.turn === msg.turn;
@@ -1364,8 +1637,9 @@ Object.assign(CodemanApp.prototype, {
 
   /** One drawn message. A long prompt folds to its first lines. */
   _chatViewBuildMessage(msg, agentLabel, continuation) {
-    // A compaction is a line across the thread with Claude Code's own notice on it.
-    if (msg.compaction) {
+    // A compaction or an interruption is a line across the thread with Claude Code's own
+    // notice on it.
+    if (msg.compaction || msg.interrupted) {
       const divider = document.createElement('div');
       divider.className = 'chat-view-divider';
       divider.setAttribute('role', 'separator');
@@ -1745,7 +2019,12 @@ Object.assign(CodemanApp.prototype, {
     // A dialog in the pane would take the text and the Enter. The box keeps the message.
     if (this._chatViewDialogPending(sessionId)) {
       const agent = this._getResponseViewerAgentLabel?.() || 'Claude';
-      this.showToast?.(`${agent} is waiting for your answer in the terminal.`, 'warning');
+      this.showToast?.(
+        this._chatViewQuestionItem(sessionId)
+          ? this._chatViewT('Answer the question from {agent} first.', { agent })
+          : `${agent} is waiting for your answer in the terminal.`,
+        'warning'
+      );
       return;
     }
     // The paste would land after the unsent text, and the Enter would submit both as one prompt.

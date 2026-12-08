@@ -78,6 +78,7 @@ interface FrontendApp {
   _onHookIdlePrompt(data: Record<string, unknown>): void;
   _onHookPermissionPrompt(data: Record<string, unknown>): void;
   seedApprovals(): Promise<void>;
+  _onApprovalPending(item: Partial<ApprovalItem>): void;
   _mobileOverviewState(session: Record<string, unknown>, hooks?: Set<string>): string;
 }
 
@@ -229,5 +230,19 @@ describe('a dialog blocking the agent alerts even while it watches', () => {
     inbox.stop();
     const [built] = buildRows([row()], new Map([[SESSION, item]]));
     expect(built.state).toBe('blocked-permission');
+  });
+});
+
+describe('an item the server opened without a hook', () => {
+  // A dialog's next step after an answer, or a dialog found on screen at boot, comes as
+  // approval:pending alone. Its tab alert must still be armed, as the hook would have.
+  it('arms the tab alert for a dialog, and not for an idle prompt or an acknowledged item', () => {
+    const app = loadFrontend();
+    app._onApprovalPending({ id: 's1:2', sessionId: 's1', kind: 'permission' });
+    expect([...(app.pendingHooks.get('s1') ?? [])]).toEqual(['permission_prompt']);
+    app._onApprovalPending({ id: 's2:1', sessionId: 's2', kind: 'idle' });
+    app._onApprovalPending({ id: 's3:1', sessionId: 's3', kind: 'permission', acknowledgedAt: 1 });
+    expect(app.pendingHooks.has('s2')).toBe(false);
+    expect(app.pendingHooks.has('s3')).toBe(false);
   });
 });

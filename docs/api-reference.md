@@ -630,6 +630,17 @@ writes after a compaction it ran while the session waited. Claude wrote none of 
 text, so a client can draw it as a divider, and a compaction never becomes the read's
 last response `text`. A compaction is never part of the `context=turn` read either.
 
+Claude Code writes `[Request interrupted by user]` as a user row when the user stops a
+turn, and `[Request interrupted by user for tool use]` when Esc closes a dialog. Such a
+row reads as a `response` message with `interrupted: true`, whose text is the line without
+its brackets. The user typed none of it, so a client can draw it as a notice. Like a
+compaction, it never becomes the read's last response `text` and is never part of the
+`context=turn` read.
+
+The answers to an AskUserQuestion read as a `prompt` message from the user, one
+`question → answer` line per question, in the order Claude asked them. They come from the
+tool's result row, and a declined question adds none.
+
 A full read of a Claude transcript also starts a transcript watcher when none runs for
 the session. A watcher normally starts at the session's first hook or statusline report,
 so a session picked up after a server restart has none until one of those arrives. The
@@ -1488,10 +1499,22 @@ Design: [`approvals-inbox-plan.md`](approvals-inbox-plan.md).
 - `GET /api/v1/approvals` → `{ approvals: ApprovalItem[] }`, oldest first,
   ownership-scoped in multi-user mode. `ApprovalItem`: `{ id, sessionId,
   sessionName, kind: 'permission'|'question'|'idle', createdAt, toolName?,
-  toolSummary?, message?, cwd?, context?, options?: {n, label}[],
-  acknowledgedAt?, answerInTerminal? }`. `context` is the ANSI-stripped visible pane frame;
-  `options` is present only when the dialog's numbered choices parsed
-  confidently; `acknowledgedAt` marks an item a human has already looked at
+  toolSummary?, message?, cwd?, context?, options?: {n, label, description?, checked?,
+  input?}[], question?, tabbed?, acknowledgedAt?, answerInTerminal? }`. `context` is the
+  ANSI-stripped visible pane frame; `options` is present only when the dialog's numbered
+  choices parsed confidently. The same parse also fills these fields:
+  - an option's `description`, the indented line under it in an AskUserQuestion;
+  - `checked` for a multi-select question's box, where `label` keeps the `[✔]` or `[ ]`;
+  - `input` on the free-text option (`Type something`);
+  - `question`, the dialog's text above its options;
+  - `tabbed` when the dialog has question tabs;
+  - `step` on a tabbed dialog, `{ index, total }`: the question shown, 1-based, out of
+    `total` questions. `index` is `total + 1` on the review screen. The server reads it from
+    the highlighted tab, so it is absent when the frame shows no highlight.
+  - `preface`, Claude's note drawn right above the dialog (the nearest `●` text block, not a
+    tool call). Claude Code can draw it before the transcript holds it.
+
+  All of these are pane text, so a client renders them as text. `acknowledgedAt` marks an item a human has already looked at
   (see `/viewed` below) and tells clients not to re-arm its tab alert. Listing
   also runs a staleness sweep over the caller's own items: the pane is
   re-captured, and an item whose dialog no longer parses is resolved as
@@ -1502,7 +1525,20 @@ Design: [`approvals-inbox-plan.md`](approvals-inbox-plan.md).
   digit `1`), `{ action: 'deny' }` (sends Esc), `{ action: 'option', option: n }`
   (sends the digit; accepted only when `n` is among the item's parsed
   `options`), or `{ action: 'text', text }` (idle prompts only; submits the
-  line as a prompt). `404 NOT_FOUND` when the item is no longer pending,
+  line as a prompt). Three more actions answer an AskUserQuestion:
+  - `{ action: 'option', option: n, text }` picks the free-text option `n` (one with
+    `input: true`, else `400`). The server sends the digit, then the text and Enter.
+  - `{ action: 'next' }` sends the Right arrow, which moves a `tabbed` dialog to its next
+    question or its review screen. An untabbed item gets `400`.
+  - `{ action: 'back' }` sends the Left arrow, which moves a `tabbed` dialog back one
+    question so an answer can be changed. On the first question Claude Code ignores it.
+    An untabbed item gets `400`.
+
+  A tabbed dialog stays on screen after an answer. It moves to the next question, ticks a
+  box, or shows its review screen, and Claude Code fires no hook for that. So the server
+  reads the pane 700 ms after a `tabbed` answer and opens a new item for the step it finds,
+  with the answered item's hook fields. It opens none once the composer or a working line
+  is back. `404 NOT_FOUND` when the item is no longer pending,
   `400 INVALID_INPUT` for an `answerInTerminal` item (`<CLI> approvals must be
   answered in the terminal`), `409 CONFLICT` when the dialog left the screen or
   another actor answered first, `422 OPERATION_FAILED` when the session refused input.

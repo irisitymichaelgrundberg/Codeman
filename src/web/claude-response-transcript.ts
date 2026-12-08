@@ -54,7 +54,15 @@ export interface ClaudeResponseMessage {
    * is Claude Code's own notice, and Claude wrote none of it.
    */
   compaction?: 'manual' | 'auto' | 'idle';
+  /**
+   * Claude Code's notice that the user stopped a turn or closed a dialog with Esc
+   * (`[Request interrupted by user]`, `... for tool use]`). Claude Code writes it as a user
+   * row, but the user typed none of it, so it is a notice: the text without its brackets.
+   */
+  interrupted?: boolean;
 }
+
+const INTERRUPT_NOTICE = /^\[(Request interrupted by user[^\]]*)\]$/;
 
 /**
  * The last assistant text of a transcript and every message, as the route answers them, and the
@@ -92,6 +100,30 @@ interface ClaudeTranscriptEntry {
     timestamp?: string;
     origin?: { kind?: string };
   };
+  // The tool result of an AskUserQuestion carries the questions and the user's answers, keyed
+  // by question text (measured on 2.1.337). Unvalidated like `attachment`: a missing or renamed
+  // field means "no answers".
+  toolUseResult?: { questions?: unknown; answers?: unknown };
+}
+
+/**
+ * The user's answers to an AskUserQuestion, one `question → answer` line each, in the order
+ * Claude asked them, as Claude Code prints them under the tool call. Null for any other row.
+ */
+function questionAnswersText(entry: ClaudeTranscriptEntry): string | null {
+  const result = entry.toolUseResult;
+  if (!result || typeof result !== 'object') return null;
+  const { questions, answers } = result;
+  if (!Array.isArray(questions) || !answers || typeof answers !== 'object') return null;
+  const byQuestion = answers as Record<string, unknown>;
+  const lines: string[] = [];
+  for (const asked of questions) {
+    const question = (asked as { question?: unknown } | null)?.question;
+    if (typeof question !== 'string') continue;
+    const answer = byQuestion[question];
+    if (typeof answer === 'string' && answer.trim()) lines.push(`${question} → ${answer.trim()}`);
+  }
+  return lines.length ? lines.join('\n') : null;
 }
 
 function extractClaudeText(content: unknown, separator: string): string {
@@ -182,15 +214,19 @@ export class ClaudeResponseParser {
     for (const line of text.split('\n')) this.feedLine(line);
   }
 
-  private pushUserMessage(text: string, timestamp: string | undefined, queued: boolean): void {
+  private pushUserMessage(text: string, timestamp: string | undefined, queued: boolean, sameTurn = false): void {
     // A run of consecutive human inputs (a mid-turn queued burst) is ONE turn,
     // so the viewer renders it under one badge instead of one badge per line.
     // The keep-warm nudge never joins an earlier user run: the turn before it
     // may have ended without assistant text (an interrupt before Claude wrote
     // anything, or a turn of tool calls only), and its reply belongs to the
     // keep-alive turn, not to the user's prompt.
+    // An AskUserQuestion's answers (`sameTurn`) belong to the turn that asked: Claude goes on
+    // with the same turn once it has them.
     const isNudge = text === KEEP_WARM_NUDGE;
-    if (isNudge || this.messages.at(-1)?.role !== 'user') {
+    if (sameTurn) {
+      // Neither a new turn nor a change to the keep-alive state.
+    } else if (isNudge || this.messages.at(-1)?.role !== 'user') {
       this.turn += 1;
       this.keepAliveTurn = isNudge;
     } else if (!isNudge) {
@@ -326,8 +362,29 @@ export class ClaudeResponseParser {
         this.pushUserMessage(typed, entry.timestamp, false);
         return;
       }
-      // A tool_result block has no text block and naturally drops out here.
-      if (!text || isClaudeSyntheticUserMessage(entry, text)) return;
+      // A tool_result block has no text block and naturally drops out here, except the result
+      // of an AskUserQuestion: the user chose those answers, so they are drawn as the user's.
+      if (!text) {
+        const answers = entry.isMeta ? null : questionAnswersText(entry);
+        if (answers && !this.currentUserFragments.has(answers)) {
+          this.pushUserMessage(answers, entry.timestamp, false, true);
+        }
+        return;
+      }
+      const interrupt = entry.isMeta ? null : text.match(INTERRUPT_NOTICE);
+      if (interrupt) {
+        this.messages.push({
+          kind: 'response',
+          label: 'Response',
+          role: 'assistant',
+          text: interrupt[1],
+          timestamp: entry.timestamp,
+          turn: this.turn,
+          interrupted: true,
+        });
+        return;
+      }
+      if (isClaudeSyntheticUserMessage(entry, text)) return;
       // Claude replays the initial user row while restoring a transcript, and
       // a CLI that also wrote an absorbed prompt as a user row would double it.
       // Both collapse here. The same prompt sent again AFTER a reply is a

@@ -234,6 +234,11 @@
     Commands: '命令',
     'Attach files': '附加文件',
     'Open terminal': '打开终端',
+    // The question card that answers a dialog in the pane (chat-view.js _chatViewQuestionNodes).
+    '{agent} asks': '{agent} 提问',
+    '{agent} asks to use {tool}': '{agent} 请求使用 {tool}',
+    'Could not answer, the question may already be answered': '无法回答，这个问题可能已经回答过了',
+    'Answer the question from {agent} first.': '请先回答 {agent} 的问题。',
     "Unsent text in the terminal's input box:": '终端输入框里有未发送的文字：',
     "Throw away the unsent text in the terminal's input box": '丢弃终端输入框里未发送的文字',
     'A turn is running. Stop it first, then clear the input box.': '当前轮次正在运行。请先停止，再清除输入框。',

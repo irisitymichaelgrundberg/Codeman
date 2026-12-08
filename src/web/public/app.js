@@ -3038,7 +3038,7 @@ class CodemanApp {
    * turn, or the last row when the reader emits no numeric turns (Codex, the
    * pane parser). Tool and status blocks share the assistant role but are not
    * the answer. Neither is a `!` command's output, which Claude did not write, nor a
-   * compaction's notice, which Claude Code wrote.
+   * compaction's or an interruption's notice, which Claude Code wrote.
    */
   _responseViewerMarkdownFrom(messages) {
     const answers = messages.filter(
@@ -3048,6 +3048,7 @@ class CodemanApp {
         (!msg.kind || msg.kind === 'response') &&
         !msg.shellOutput &&
         !msg.compaction &&
+        !msg.interrupted &&
         msg.text?.trim()
     );
     const last = answers[answers.length - 1];
@@ -3536,9 +3537,9 @@ class CodemanApp {
     try {
       const res = await fetch(`/api/sessions/${this.activeSessionId}/last-response?context=full`);
       const data = (await res.json())?.data ?? {};
-      // The chat view draws a compaction as a divider. The Response Viewer shows none, so its
-      // notice never reads as a message Claude wrote.
-      const messages = (data.messages || []).filter((msg) => !msg?.compaction);
+      // The chat view draws a compaction or an interruption as a divider. The Response Viewer
+      // shows neither, so the notice never reads as a message Claude or the user wrote.
+      const messages = (data.messages || []).filter((msg) => !msg?.compaction && !msg?.interrupted);
       const body = document.getElementById('responseViewerBody');
       const title = document.getElementById('responseViewerTitle');
       if (!body) return;

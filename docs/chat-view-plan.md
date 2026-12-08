@@ -60,6 +60,10 @@ reads "Conversation compacted". Claude Code can also compact while the session w
 before the prompt cache expires. It then writes a notice after the boundary, and the
 line shows that notice: "Compacted while idle, before the prompt cache expired".
 
+An interruption gets the same kind of line. Claude Code writes `[Request interrupted by
+user]` when the user stops a turn, and `... for tool use]` when Esc closes a dialog. The
+line shows that text without its brackets, because the user typed none of it.
+
 Between turns, Claude can still run work in the background, such as a background
 shell or a monitor. The server reads that off Claude's screen as the session's
 `watching` value, and the status line then says so, for example "1 shell still
@@ -82,9 +86,10 @@ returns the whole conversation as prompt and response messages, each tagged with
 its turn number. The Response Viewer's "More" button uses it today, so the chat
 view needs no new reader for its first version.
 
-That reader keeps only text and compactions. It drops tool calls, tool results and
-thinking blocks, so in phase 1 the conversation shows prompts, answers and a line at
-each compaction.
+That reader keeps only text, compactions and interruptions. It drops tool calls, tool
+results and thinking blocks, so in phase 1 the conversation shows prompts, answers and a
+line at each compaction or interruption. The one tool result it keeps is an
+AskUserQuestion's, whose answers it shows as the user's message.
 
 Phase 2 adds a turn's tool activity as one muted summary line, such as
 "Read 9 files · edited 2 · ran 3 commands". A busy turn makes dozens of calls, and
@@ -288,17 +293,48 @@ but the dialog that answers it exists only in the pane.
 
 Codeman's Approvals Inbox already detects these through Claude's hooks, reads the
 options from the pane, and answers them with `POST /api/approvals/:id/answer`.
-Its store runs even while the inbox setting is off. In phase 2 the chat view shows a
-pending item for its session as a card at the bottom of the conversation, with one
-button per option. A click goes through the same answer route, which re-reads the pane
-before it types anything.
+Its store runs even while the inbox setting is off. The chat view shows a pending item
+for its session as a card above the message box, with one button per option. A click
+goes through the same answer route, which re-reads the pane before it types anything.
+The card works like this:
+
+- It shows the dialog's own text and each option's description, all read from the pane.
+- A multi-select question shows its boxes, and a click ticks one.
+- The free-text option (`Type something`) opens a field. Its text goes with the digit.
+- Next and Back move a dialog that has question tabs to its next or previous question, so a
+  skipped or wrong answer can be changed. Cancel sends Esc.
+- A dialog with question tabs shows which question is on screen, such as `(2/3)`. The
+  server reads it from the highlighted tab of a styled pane capture. Back is disabled on
+  the first question.
+- Long options stay whole in a narrow pane. Claude Code wraps a long label onto a row
+  indented like its description, and draws the description in the grey of the option's
+  number, so the server tells the two apart by colour.
+- Claude's note right above the dialog shows on the card, above the question. Claude Code
+  can draw that note before the transcript holds it, so the thread may not show it yet.
+- Open terminal stays on the card, for anything the card does not cover.
+
+The inbox lives in memory, and Claude Code fires its hook only when a dialog opens. So after
+restoring sessions at boot, the server reads each session's pane once and opens an item for
+a dialog it finds there. The frame must show a `❯` on an option, the `Esc to cancel` footer,
+no composer and no working line, so a numbered list in Claude's answer opens nothing.
+
+Once Claude Code has the answers, the chat view shows them as the user's message, one
+`question → answer` line each. The transcript reader takes them from the AskUserQuestion's
+tool result, which records the answers by question.
+
+An AskUserQuestion with several questions, or a multi-select one, stays on screen after
+each answer, and Claude Code fires no hook for its next step. The server reads the pane
+once more after such an answer and opens a new inbox item for the step it finds, so the
+card follows the dialog to its review screen. The card keeps its old content, with its
+buttons off, until that item arrives or 2.5 seconds pass. A dialog that parsed no options,
+or one from a CLI whose keys Codeman cannot verify, keeps the notice below.
 
 The pane can also need attention in ways the inbox cannot parse. For those, the
 chat view shows a notice that says "Claude is waiting for your answer in the
 terminal." and offers a button that switches to the terminal view.
 
-In phase 1, the `permission_prompt` and `elicitation_dialog` hooks raise that notice,
-and the answer cards follow in phase 2. A screen read raises it too. Some slash commands ask
+The `permission_prompt` and `elicitation_dialog` hooks raise that notice when the card
+cannot show. A screen read raises it too. Some slash commands ask
 in the terminal and fire no hook: `/add-dir <folder>` asks whether to trust a folder the
 session has not used. Claude Code draws such a question in the composer's place, so after the
 chat view sends a slash command it reads the screen once
@@ -309,12 +345,11 @@ nothing and keeps its text. A send then would type into the dialog, and its Ente
 pick the highlighted option. A session without working hooks gets neither the notice
 nor the send block: its hooks are switched off, or it is a Docker case whose hooks
 cannot reach the server. A send there can still type into a dialog. Covering those
-sessions needs a read of the screen, because the Approvals Inbox behind the phase 2
-cards is fed by the same hooks. Dialogs are rare enough for this order. Codeman starts
+sessions needs a read of the screen, because the Approvals Inbox behind the cards is
+fed by the same hooks. Dialogs are rare enough for this order. Codeman starts
 Claude with `--dangerously-skip-permissions` by default, so a session stops only for
 Claude's own questions and plan approvals. A session started in another
-permission mode stops for every permission prompt and sends each one to the
-terminal until phase 2.
+permission mode stops for every permission prompt, and the card answers those too.
 
 ## Scope
 
@@ -367,9 +402,10 @@ is off.
       Claude compacts or still runs background work, mark each compaction in the
       thread, and show the suggested next prompt as the message box's placeholder.
    5. **The statusline** under the message box.
-2. **Dialogs and tool activity.** Show approval cards inline. Extend the transcript
-   parser with tool messages and render each turn's calls as one expandable
-   summary line.
+   6. **Questions.** Answer Claude's question and permission dialogs in a card above
+      the message box, through the Approvals Inbox, one step of the dialog at a time.
+2. **Tool activity.** Extend the transcript parser with tool messages and render each
+   turn's calls as one expandable summary line.
 3. **Scale and reach.** Add incremental fetching with a cursor. Extend the view to
    remote SSH sessions, Codex and DeepSeek Harness, and lay it out for phones,
    where the chat view could replace the terminal and accessory bar entirely.

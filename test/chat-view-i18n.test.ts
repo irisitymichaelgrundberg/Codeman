@@ -15,6 +15,8 @@
  * - the running status line translates its own words and leaves the agent's text (a path, a
  *   described command) as it came.
  * - every built-in command description in the `/` menu has a Chinese entry of its own.
+ * - the question card's heading, refusal and send toast read in Chinese and keep the agent and
+ *   tool names.
  *
  * Port: N/A.
  */
@@ -170,6 +172,17 @@ describe('the chat view in zh-CN', () => {
       // Either untouched or translated as a whole, never English with a Chinese tail.
       if (CJK.test(out)) expect(out).not.toMatch(/[A-Za-z]{4,}.*仍在运行/);
       else expect(out).toBe(text);
+    }
+  });
+});
+
+describe('the question card', () => {
+  it('reads in Chinese and keeps the agent and tool names', () => {
+    expect(api.t('{agent} asks', { agent: 'Claude' })).toBe('Claude 提问');
+    expect(api.t('{agent} asks to use {tool}', { agent: 'Claude', tool: 'Bash' })).toBe('Claude 请求使用 Bash');
+    expect(api.t('Answer the question from {agent} first.', { agent: 'Claude' })).toBe('请先回答 Claude 的问题。');
+    for (const text of ['Could not answer, the question may already be answered', 'Next', 'Cancel', 'Send']) {
+      expect(api.t(text)).toMatch(CJK);
     }
   });
 });
