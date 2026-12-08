@@ -728,3 +728,187 @@ describe('approval routes: multi-user scoping', () => {
     await harness.app.close();
   });
 });
+
+// Frames measured on Claude Code 2.1.337 (an AskUserQuestion with two questions, the second
+// multi-select), cut to what the parser reads.
+const QUESTION_ONE = [
+  '────────────────────────────────────────',
+  '←  ☐ Color  ☐ Sizes  ✔ Submit  →',
+  '',
+  'Which color?',
+  '',
+  '❯ 1. Red',
+  '     A warm, bold red.',
+  '  2. Blue',
+  '     A cool, calm blue.',
+  '  3. Type something.',
+  '────────────────────────────────────────',
+  '  4. Chat about this',
+  '',
+  'Enter to select · Tab/Arrow keys to navigate · Esc to cancel',
+].join('\n');
+
+const QUESTION_TWO = [
+  '────────────────────────────────────────',
+  '←  ☒ Color  ☐ Sizes  ✔ Submit  →',
+  '',
+  'Which sizes?',
+  '',
+  '❯ 1. [ ] Small',
+  '         The small size.',
+  '  2. [✔] Medium',
+  '         The medium size.',
+  '  3. [ ] Type something',
+  '     Submit',
+  '────────────────────────────────────────',
+  '  4. Chat about this',
+  '',
+  'Enter to select · Tab/Arrow keys to navigate · Esc to cancel',
+].join('\n');
+
+const COMPOSER_AFTER = [
+  '● Answered Claude’s questions:',
+  '  1. Red',
+  '  2. Medium',
+  '────────────────────────────────────────',
+  '❯ ',
+  '────────────────────────────────────────',
+  '  ⏵⏵ bypass permissions on (shift+tab to cycle)',
+].join('\n');
+
+describe('approval routes: AskUserQuestion steps', () => {
+  let harness: RouteTestHarness;
+  let session: MockSession;
+
+  beforeEach(async () => {
+    harness = await createEnvelopeHarness();
+    session = harness.ctx.sessions.get(SESSION_ID)!;
+    session.terminalBuffer = QUESTION_ONE;
+  });
+
+  afterEach(async () => {
+    approvalInbox.cancelFollowUps();
+    for (const item of approvalInbox.listPending()) {
+      approvalInbox.resolveForSession(item.sessionId, 'dismissed');
+    }
+    await harness.app.close();
+  });
+
+  async function answer(id: unknown, payload: Record<string, unknown>) {
+    return harness.app.inject({ method: 'POST', url: `/api/approvals/${String(id)}/answer`, payload });
+  }
+
+  it('reads the question, the descriptions, the free-text option and the tabs into the item', async () => {
+    await postHook(harness, 'permission_prompt', { message: 'Claude needs your permission' });
+    const [item] = await listApprovals(harness);
+    expect(item).toMatchObject({
+      question: 'Which color?',
+      tabbed: true,
+      options: [
+        { n: 1, label: 'Red', description: 'A warm, bold red.' },
+        { n: 2, label: 'Blue', description: 'A cool, calm blue.' },
+        { n: 3, label: 'Type something.', input: true },
+        { n: 4, label: 'Chat about this' },
+      ],
+    });
+  });
+
+  it('moves to the next question with the Right arrow, and only in a tabbed dialog', async () => {
+    await postHook(harness, 'permission_prompt', {});
+    const [item] = await listApprovals(harness);
+    expect((await answer(item.id, { action: 'next' })).statusCode).toBe(200);
+    expect(session.writeBuffer).toEqual(['\x1b[C']);
+
+    session.writeBuffer.length = 0;
+    session.terminalBuffer = PERMISSION_DIALOG;
+    await postHook(harness, 'permission_prompt', {});
+    const [plain] = await listApprovals(harness);
+    expect(plain.tabbed).toBeUndefined();
+    expect((await answer(plain.id, { action: 'next' })).statusCode).toBe(400);
+    expect(session.writeBuffer).toEqual([]);
+  });
+
+  it('moves back a question with the Left arrow, and only in a tabbed dialog', async () => {
+    await postHook(harness, 'permission_prompt', {});
+    const [item] = await listApprovals(harness);
+    expect((await answer(item.id, { action: 'back' })).statusCode).toBe(200);
+    expect(session.writeBuffer).toEqual(['\x1b[D']);
+
+    session.writeBuffer.length = 0;
+    session.terminalBuffer = PERMISSION_DIALOG;
+    await postHook(harness, 'permission_prompt', {});
+    const [plain] = await listApprovals(harness);
+    expect((await answer(plain.id, { action: 'back' })).statusCode).toBe(400);
+    expect(session.writeBuffer).toEqual([]);
+  });
+
+  it('types free text only after the free-text option opens its field, and only for that option', async () => {
+    await postHook(harness, 'permission_prompt', {});
+    const [item] = await listApprovals(harness);
+    expect((await answer(item.id, { action: 'option', option: 1, text: 'Green' })).statusCode).toBe(400);
+    expect(session.writeBuffer).toEqual([]);
+    // The digit moves the selection to the free-text row, which is how its field shows open.
+    const write = session.writeViaMux.bind(session);
+    session.writeViaMux = async (text: string) => {
+      const written = await write(text);
+      if (text === '3')
+        session.terminalBuffer = QUESTION_ONE.replace('❯ 1. Red', '  1. Red').replace('  3. Type', '❯ 3. Type');
+      return written;
+    };
+    const res = await answer(item.id, { action: 'option', option: 3, text: 'Green\nplease' });
+    expect(res.statusCode).toBe(200);
+    expect(session.writeBuffer).toEqual(['3', 'Green please\r']);
+  });
+
+  it('gives the item back when the free-text field does not open, and types no text', async () => {
+    await postHook(harness, 'permission_prompt', {});
+    const [item] = await listApprovals(harness);
+    const res = await answer(item.id, { action: 'option', option: 3, text: 'Green' });
+    expect(res.statusCode).toBe(409);
+    expect(session.writeBuffer).toEqual(['3']);
+    expect((await listApprovals(harness)).map((i) => i.id)).toEqual([item.id]);
+  });
+
+  it('refuses an answer meant for a question the dialog no longer shows', async () => {
+    await postHook(harness, 'permission_prompt', {});
+    const [item] = await listApprovals(harness);
+    // Answered in the terminal: the pane shows question 2 while the client still shows question 1.
+    session.terminalBuffer = QUESTION_TWO;
+    const res = await answer(item.id, { action: 'option', option: 1, seen: 'Which color?' });
+    expect(res.statusCode).toBe(409);
+    expect(session.writeBuffer).toEqual([]);
+    expect((await answer(item.id, { action: 'option', option: 1, seen: 'Which sizes?' })).statusCode).toBe(200);
+    expect(session.writeBuffer).toEqual(['1']);
+  });
+
+  it('opens an item for the next step the dialog shows after an answer', async () => {
+    await postHook(harness, 'permission_prompt', { message: 'Claude needs your permission' });
+    const [first] = await listApprovals(harness);
+    session.terminalBuffer = QUESTION_TWO;
+    expect((await answer(first.id, { action: 'option', option: 2 })).statusCode).toBe(200);
+    expect(await listApprovals(harness)).toHaveLength(0);
+    await new Promise((r) => setTimeout(r, 900));
+    const [next] = await listApprovals(harness);
+    expect(next).toMatchObject({
+      kind: 'permission',
+      message: 'Claude needs your permission',
+      question: 'Which sizes?',
+    });
+    expect(next.id).not.toBe(first.id);
+    expect(next.options).toEqual([
+      { n: 1, label: '[ ] Small', checked: false, description: 'The small size.' },
+      { n: 2, label: '[✔] Medium', checked: true, description: 'The medium size.' },
+      { n: 3, label: '[ ] Type something', checked: false, input: true },
+      { n: 4, label: 'Chat about this' },
+    ]);
+  });
+
+  it('opens nothing once the composer is back, even with a numbered list above it', async () => {
+    await postHook(harness, 'permission_prompt', {});
+    const [first] = await listApprovals(harness);
+    session.terminalBuffer = COMPOSER_AFTER;
+    expect((await answer(first.id, { action: 'option', option: 1 })).statusCode).toBe(200);
+    await new Promise((r) => setTimeout(r, 900));
+    expect(await listApprovals(harness)).toHaveLength(0);
+  });
+});

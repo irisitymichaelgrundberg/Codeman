@@ -50,6 +50,15 @@ export type ApprovalResolution =
 export interface ApprovalOption {
   n: number;
   label: string;
+  /** The indented line(s) Claude Code draws under the option (an AskUserQuestion description). */
+  description?: string;
+  /**
+   * A multi-select question's checkbox: true for `[✔]`, false for `[ ]`, absent for an option
+   * without one. The label keeps its box, so a client that ignores this still shows the state.
+   */
+  checked?: boolean;
+  /** An AskUserQuestion's free-text option (`Type something`): its digit opens a text field. */
+  input?: boolean;
 }
 
 export interface ApprovalItem {
@@ -88,6 +97,31 @@ export interface ApprovalItem {
    * answer endpoint accepts; absent → only approve('1')/deny(Esc) are allowed.
    */
   options?: ApprovalOption[];
+  /**
+   * The dialog's own text above its options, from the same parse as `options`: an
+   * AskUserQuestion's question, or a permission prompt's tool and command. Pane-derived, so a
+   * client renders it as text, never as markup.
+   */
+  question?: string;
+  /**
+   * The dialog has a row of question tabs (`←  ☐ Color  ☐ Sizes  ✔ Submit  →`), drawn when an
+   * AskUserQuestion has several questions or a multi-select one. The Right and Left arrows then
+   * move between its questions and the review screen, so the answer route accepts `next` and
+   * `back` only for such an item.
+   */
+  tabbed?: boolean;
+  /**
+   * Where a tabbed dialog stands: question `index` of `total`, 1-based. `index` is `total + 1`
+   * on the review screen. Read from the highlighted tab, so it is absent when the frame showed
+   * no highlight.
+   */
+  step?: QuestionStep;
+  /**
+   * Claude's note drawn right above the dialog: the last `●` text block, such as the reason it
+   * asks again. Claude Code sometimes draws it before the transcript holds it, so the chat thread
+   * cannot show it yet. Pane-derived, so a client renders it as text.
+   */
+  preface?: string;
   /**
    * When true the dialog belongs to a third-party TUI whose keystrokes Codeman
    * cannot verify (today: DeepSeek Harness / `hooks: 'supervised'`). The item
@@ -155,10 +189,22 @@ const RECAPTURE_DELAY_MS = 600;
  * mistaken for one that is gone.
  */
 const STALE_CHECK_DELAY_MS = 3000;
+/**
+ * How long after an answer the inbox looks for the dialog's next step. An AskUserQuestion with
+ * several questions, or a multi-select one, stays on screen after a digit: it moves to the next
+ * question, ticks a box, or shows its review screen. Claude Code fires no hook for that, so
+ * without this read the step would have no item and could only be answered in the terminal.
+ * Measured on 2.1.337: the next frame is painted well inside this delay.
+ */
+const FOLLOW_UP_DELAY_MS = 700;
 /** Context kept per item: enough for a dialog plus a few lines above it. */
-const MAX_CONTEXT_CHARS = 4000;
-const MAX_CONTEXT_LINES = 30;
-const MAX_OPTION_LABEL_CHARS = 120;
+// A dialog with long options in a narrow pane wraps onto many rows, and the top of the window
+// holds its question and option 1, so the window must fit a whole dialog.
+const MAX_CONTEXT_CHARS = 8000;
+const MAX_CONTEXT_LINES = 60;
+const MAX_OPTION_LABEL_CHARS = 300;
+/** Rows under one option (wrapped label plus description) that still belong to it. */
+const MAX_OPTION_BODY_LINES = 12;
 
 // ─── Pure helpers ────────────────────────────────────────────────────────────
 
@@ -210,33 +256,320 @@ export function normalizeCapturedFrame(raw: string | null | undefined): string |
  * does not have it.
  */
 export function parseDialogOptions(context: string | undefined): ApprovalOption[] | undefined {
+  return scanDialogOptions(context)?.options.map(({ n, label }) => ({ n, label }));
+}
+
+/** Where a tabbed AskUserQuestion stands. */
+export interface QuestionStep {
+  index: number;
+  total: number;
+}
+
+// eslint-disable-next-line no-control-regex
+const SGR_SPLIT_PATTERN = /(\x1b\[[\d;]*m)/;
+// eslint-disable-next-line no-control-regex
+const SGR_PARAMS_PATTERN = /^\x1b\[([\d;]*)m$/;
+const TAB_GLYPH_PATTERN = /[☐☒✔]\s/g;
+
+/**
+ * Read which question a tabbed AskUserQuestion shows, from a STYLED frame (`capture-pane -e`).
+ * Claude Code marks the current tab only by its background colour, which a plain frame loses:
+ *
+ *     ←  [bg] ☐ Color [/bg]  ☐ Size  ☐ Shape  ✔ Submit  →
+ *
+ * Every tab but a last `Submit` one is a question. Returns undefined without a tab row or a
+ * highlighted tab.
+ */
+export function parseQuestionStep(raw: string | null | undefined): QuestionStep | undefined {
+  if (!raw) return undefined;
+  const rows = raw.replace(CURSOR_POSITION_PATTERN, (_m, _row, col) => (!col || col === '1' ? '\n' : ' ')).split('\n');
+  const row = [...rows].reverse().find((line) => DIALOG_ARROW_TABS_PATTERN.test(stripAnsi(line)));
+  if (!row) return undefined;
+  const tabs: { label: string; current: boolean }[] = [];
+  let background = false;
+  for (const part of row.split(SGR_SPLIT_PATTERN)) {
+    const sgr = part.match(SGR_PARAMS_PATTERN);
+    if (sgr) {
+      background = nextBackground(background, sgr[1]);
+      continue;
+    }
+    TAB_GLYPH_PATTERN.lastIndex = 0;
+    let match: RegExpExecArray | null;
+    while ((match = TAB_GLYPH_PATTERN.exec(part))) {
+      const rest = part.slice(match.index + match[0].length);
+      const label = rest.split(/\s{2,}|[☐☒✔→]/)[0].trim();
+      tabs.push({ label, current: background });
+    }
+  }
+  const questions = tabs.length && tabs[tabs.length - 1].label === 'Submit' ? tabs.length - 1 : tabs.length;
+  const at = tabs.findIndex((tab) => tab.current);
+  if (questions < 1 || at < 0) return undefined;
+  return { index: at + 1, total: questions };
+}
+
+/** Follow one SGR sequence's effect on "a background colour or reverse video is on". */
+function nextBackground(on: boolean, params: string): boolean {
+  const codes = params === '' ? [0] : params.split(';').map(Number);
+  for (let i = 0; i < codes.length; i++) {
+    const code = codes[i];
+    if (code === 38 || code === 58) i += codes[i + 1] === 5 ? 2 : codes[i + 1] === 2 ? 4 : 0;
+    else if (code === 48) {
+      on = true;
+      i += codes[i + 1] === 5 ? 2 : codes[i + 1] === 2 ? 4 : 0;
+    } else if (code === 0 || code === 49 || code === 27) on = false;
+    else if (code === 7 || (code >= 40 && code <= 47) || (code >= 100 && code <= 107)) on = true;
+  }
+  return on;
+}
+
+/**
+ * The styled rows of `raw` that line up with the last `count` lines of its normalized frame,
+ * or undefined when the frame carries no colour. Both come from the same rows, so they line
+ * up from the end.
+ */
+function alignStyledLines(raw: string | null | undefined, count: number): string[] | undefined {
+  // eslint-disable-next-line no-control-regex
+  if (!raw || !/\x1b\[[\d;]*m/.test(raw)) return undefined;
+  const rows = raw.replace(CURSOR_POSITION_PATTERN, (_m, _row, col) => (!col || col === '1' ? '\n' : ' ')).split('\n');
+  while (rows.length > 0 && stripAnsi(rows[rows.length - 1]).trim() === '') rows.pop();
+  if (rows.length < count) return undefined;
+  return rows.slice(rows.length - count);
+}
+
+/**
+ * The foreground colour in force at the first visible character of a styled row that `pick`
+ * accepts, as its SGR parameters (`38;5;246`), or `default`. Undefined when no character is.
+ */
+function foregroundAt(row: string | undefined, pick: (ch: string) => boolean): string | undefined {
+  if (row === undefined) return undefined;
+  let colour = 'default';
+  for (const part of row.split(SGR_SPLIT_PATTERN)) {
+    const sgr = part.match(SGR_PARAMS_PATTERN);
+    if (sgr) {
+      colour = nextForeground(colour, sgr[1]);
+      continue;
+    }
+    for (const ch of part) if (pick(ch)) return colour;
+  }
+  return undefined;
+}
+
+/** Follow one SGR sequence's effect on the foreground colour. */
+function nextForeground(colour: string, params: string): string {
+  const codes = params === '' ? [0] : params.split(';').map(Number);
+  for (let i = 0; i < codes.length; i++) {
+    const code = codes[i];
+    const span = codes[i + 1] === 5 ? 2 : codes[i + 1] === 2 ? 4 : 0;
+    if (code === 38) {
+      colour = codes.slice(i, i + span + 1).join(';');
+      i += span;
+    } else if (code === 48 || code === 58) i += span;
+    else if (code === 0 || code === 39) colour = 'default';
+    else if ((code >= 30 && code <= 37) || (code >= 90 && code <= 97)) colour = String(code);
+  }
+  return colour;
+}
+
+/** What {@link parseDialog} reads from a dialog frame. */
+export interface ParsedDialog {
+  options: ApprovalOption[];
+  question?: string;
+  tabbed: boolean;
+  preface?: string;
+}
+
+const MAX_PREFACE_CHARS = 1200;
+const PREFACE_BULLET_PATTERN = /^● /;
+/** A `●` row that is a tool call (`● Bash(...)`) or Claude Code's record of answers, not text. */
+const PREFACE_NOT_TEXT_PATTERN = /^● (?:[\w.:-]+\(|(?:Answered|Declined|User answered)\b)/;
+
+/**
+ * The text block Claude drew right above the dialog that starts at row `top`: the nearest `●`
+ * block, its wrapped rows joined. Claude Code tags a summary it generated with `· summary`,
+ * which is dropped. Undefined when the nearest block is a tool call or no block is close.
+ */
+function readPreface(lines: string[], top: number): string | undefined {
+  let at = top - 1;
+  while (at >= 0 && !lines[at].trim()) at--;
+  const end = at;
+  while (at >= 0 && !PREFACE_BULLET_PATTERN.test(lines[at]) && end - at < 20) {
+    if (!/^\s{2}\S/.test(lines[at])) return undefined;
+    at--;
+  }
+  if (at < 0 || !PREFACE_BULLET_PATTERN.test(lines[at]) || PREFACE_NOT_TEXT_PATTERN.test(lines[at])) return undefined;
+  const block = lines.slice(at, end + 1);
+  if (block.some((line) => line.includes('⎿'))) return undefined;
+  const text = block
+    .map((line) => line.trim())
+    .join(' ')
+    .replace(PREFACE_BULLET_PATTERN, '')
+    .replace(/\s+·\s+summary$/, '')
+    .trim();
+  return text ? text.slice(0, MAX_PREFACE_CHARS) : undefined;
+}
+
+const DIALOG_RULE_PATTERN = /^\s*[─━-]{3,}.*$/;
+/** The question tabs of an AskUserQuestion: `←  ☐ Color  ☒ Sizes  ✔ Submit  →`, or `☐ Fruit` alone. */
+const DIALOG_TABS_PATTERN = /^\s*(?:←\s.*→|[☐☒✔]\s\S.*)\s*$/;
+const DIALOG_ARROW_TABS_PATTERN = /^\s*←\s.*→\s*$/;
+/** The footer Claude Code draws under a dialog: `Enter to select · ↑/↓ to navigate · Esc to cancel`. */
+const DIALOG_FOOTER_PATTERN = /\bEsc to cancel\b/;
+
+/**
+ * Whether a frame shows one of Claude Code's dialogs, not just a numbered list in Claude's own
+ * answer: a `❯` on one of the options, and Claude Code's chrome around them. That chrome is the
+ * `Esc to cancel` footer, or for an AskUserQuestion's review screen, which has no footer, its
+ * arrow tab row.
+ */
+export function looksLikeOpenDialog(context: string | undefined): boolean {
+  const scan = scanDialogOptions(context);
+  if (!scan || !scan.options.some((o) => /❯/.test(scan.lines[o.line]))) return false;
+  if (scan.lines.slice(-6).some((line) => DIALOG_FOOTER_PATTERN.test(line))) return true;
+  return scan.lines.slice(0, scan.options[0].line).some((line) => DIALOG_ARROW_TABS_PATTERN.test(line));
+}
+
+/**
+ * Whether the free-text option `n` holds the selection, which is how Claude Code shows that its
+ * field opened after the option's digit.
+ */
+export function freeTextFieldOpen(raw: string | null | undefined, n: number): boolean {
+  const scan = scanDialogOptions(normalizeCapturedFrame(raw));
+  const option = scan?.options.find((o) => o.n === n);
+  return !!option && /❯/.test(scan!.lines[option.line]);
+}
+const QUESTION_GUTTER_PATTERN = /^│\s?/;
+const CHECKBOX_PATTERN = /^\[([ ✔✓xX])\]\s*/;
+const FREE_TEXT_OPTION_PATTERN = /^Type something\.?$/i;
+const MAX_DESCRIPTION_CHARS = 600;
+const MAX_QUESTION_CHARS = 600;
+const MAX_QUESTION_LINES = 8;
+
+/**
+ * {@link parseDialogOptions}, plus what a card needs to stand in for the dialog: each option's
+ * description and checkbox, the free-text option, the text above the options, and whether the
+ * dialog has question tabs. The option block is the same one, so the digits match.
+ *
+ * - A description is an option's following lines indented at least as far as its label, up to
+ *   the next option, a rule, or a line indented less (the footer). The bare `Submit` row of a
+ *   multi-select question is not one.
+ * - The question is the text between the nearest rule or tab row above option 1 and option 1.
+ */
+export function parseDialog(context: string | undefined, raw?: string | null): ParsedDialog | undefined {
+  const scan = scanDialogOptions(context);
+  if (!scan) return undefined;
+  const { lines, options: found } = scan;
+  const styled = alignStyledLines(raw, lines.length);
+  const options: ApprovalOption[] = found.map((o, i) => {
+    let label = o.label;
+    const stop = i + 1 < found.length ? found[i + 1].line : lines.length;
+    // Claude Code draws a description in the grey of the option's number, and a label that
+    // wraps keeps the label's colour. Without styles every indented row is description.
+    const numberColour = styled ? foregroundAt(styled[o.line], (ch) => /\d/.test(ch)) : undefined;
+    const description: string[] = [];
+    for (let at = o.line + 1; at < stop; at++) {
+      const line = lines[at];
+      if (!line.trim()) continue;
+      if (DIALOG_RULE_PATTERN.test(line) || indentOf(line) < o.labelColumn) break;
+      if (line.trim() === 'Submit') continue;
+      const wrapsLabel =
+        !description.length &&
+        numberColour !== undefined &&
+        foregroundAt(styled![at], (ch) => ch.trim() !== '') !== numberColour;
+      if (wrapsLabel) label = `${label} ${line.trim()}`.slice(0, MAX_OPTION_LABEL_CHARS);
+      else description.push(line.trim());
+    }
+    const option: ApprovalOption = { n: o.n, label };
+    const box = label.match(CHECKBOX_PATTERN);
+    if (box) option.checked = box[1] !== ' ';
+    if (FREE_TEXT_OPTION_PATTERN.test(label.replace(CHECKBOX_PATTERN, '').trim())) option.input = true;
+    if (description.length) option.description = description.join(' ').slice(0, MAX_DESCRIPTION_CHARS);
+    return option;
+  });
+  let tabbed = false;
+  const above: string[] = [];
+  let top = -1;
+  for (let at = found[0].line - 1; at >= 0; at--) {
+    const line = lines[at];
+    if (DIALOG_RULE_PATTERN.test(line)) {
+      top = at;
+      break;
+    }
+    if (DIALOG_TABS_PATTERN.test(line)) {
+      tabbed = DIALOG_ARROW_TABS_PATTERN.test(line);
+      // The dialog's rule sits on the row above its tabs.
+      top = at > 0 && DIALOG_RULE_PATTERN.test(lines[at - 1]) ? at - 1 : -1;
+      break;
+    }
+    above.unshift(line);
+  }
+  const preface = top > 0 ? readPreface(lines, top) : undefined;
+  while (above.length && !above[0].trim()) above.shift();
+  while (above.length && !above[above.length - 1].trim()) above.pop();
+  // Claude Code draws a `│` bar in front of each line of some questions (seen on a long one
+  // on 2.1.337). The bar is chrome, not text.
+  const question = above
+    .slice(-MAX_QUESTION_LINES)
+    .map((line) => line.trim().replace(QUESTION_GUTTER_PATTERN, ''))
+    .join('\n')
+    .replace(/\n{2,}/g, '\n')
+    .slice(0, MAX_QUESTION_CHARS);
+  return { options, ...(question ? { question } : {}), tabbed, ...(preface ? { preface } : {}) };
+}
+
+function indentOf(line: string): number {
+  return line.length - line.trimStart().length;
+}
+
+interface ScannedOption extends ApprovalOption {
+  /** Index of the option's row in `lines`. */
+  line: number;
+  /** Column where the label starts, after `❯ 1. `. */
+  labelColumn: number;
+}
+
+/** The scan behind {@link parseDialogOptions} and {@link parseDialog}: the last complete block. */
+function scanDialogOptions(context: string | undefined): { lines: string[]; options: ScannedOption[] } | undefined {
   if (!context) return undefined;
   const lines = context.split('\n');
-  let lastComplete: ApprovalOption[] | undefined;
-  let run: ApprovalOption[] = [];
+  let lastComplete: ScannedOption[] | undefined;
+  let run: ScannedOption[] = [];
   let gap = 0;
+  let body = 0;
   const commit = () => {
     if (run.length >= 2 && run.length <= 6) lastComplete = run;
     run = [];
     gap = 0;
+    body = 0;
   };
-  for (const line of lines) {
-    const m = line.match(/^\s*(?:❯\s*)?(\d)[.)]\s+(.+)$/);
-    const n = m ? Number(m[1]) : NaN;
+  lines.forEach((line, at) => {
+    const m = line.match(/^(\s*(?:❯\s*)?(\d)[.)]\s+)(.+)$/);
+    const n = m ? Number(m[2]) : NaN;
+    const option = (): ScannedOption => ({
+      n,
+      label: m![3].trim().slice(0, MAX_OPTION_LABEL_CHARS),
+      line: at,
+      labelColumn: m![1].length,
+    });
+    const last = run[run.length - 1];
     if (m && n === run.length + 1) {
-      run.push({ n, label: m[2].trim().slice(0, MAX_OPTION_LABEL_CHARS) });
+      run.push(option());
       gap = 0;
+      body = 0;
     } else if (m && n === 1) {
       commit();
-      run = [{ n: 1, label: m[2].trim().slice(0, MAX_OPTION_LABEL_CHARS) }];
+      run = [option()];
+    } else if (last && line.trim() && indentOf(line) >= last.labelColumn && ++body <= MAX_OPTION_BODY_LINES) {
+      // A wrapped label or a description: indented under the option's label, so it belongs to
+      // the option however many rows a narrow pane wraps it onto.
+      gap = 0;
     } else if (run.length > 0 && ++gap > 3) {
       // Too far past the last option for this to still be its description:
       // the block is over.
       commit();
     }
-  }
+  });
   commit();
-  return lastComplete;
+  return lastComplete ? { lines, options: lastComplete } : undefined;
 }
 
 // ─── Registry ────────────────────────────────────────────────────────────────
@@ -248,6 +581,8 @@ export class ApprovalInbox {
   private itemTimers = new Map<string, ReturnType<typeof setTimeout>[]>();
   /** Capture callbacks kept for answer-time re-verification; dropped on remove. */
   private captures = new Map<string, () => string | null>();
+  /** Pending {@link followUp} reads and their sessions, cleared by `stop()` and `cancelFollowUps()`. */
+  private followUpTimers = new Map<ReturnType<typeof setTimeout>, string>();
   private seq = 0;
   private stopped = false;
 
@@ -360,8 +695,8 @@ export class ApprovalInbox {
     }
     const context = normalizeCapturedFrame(raw);
     if (!context) return true;
-    const options = parseDialogOptions(context);
-    if (!options) {
+    const dialog = parseDialog(context, raw);
+    if (!dialog) {
       if (item.options || CLAUDE_WORKING_LINE_PATTERN.test(context)) {
         this.remove(item, 'resolved_in_terminal');
         return false;
@@ -369,7 +704,7 @@ export class ApprovalInbox {
       return true; // never parsed and the pane is not visibly working: unreadable, not gone
     }
     item.context = context;
-    item.options = options;
+    applyDialog(item, dialog, raw);
     return true;
   }
 
@@ -431,6 +766,106 @@ export class ApprovalInbox {
   listPending(): ApprovalItem[] {
     for (const sessionId of [...this.items.keys()]) this.getForSession(sessionId);
     return [...this.items.values()].sort((a, b) => a.createdAt - b.createdAt);
+  }
+
+  /** The pane reader an item was raised with, for {@link followUp} after a `take()`. */
+  captureOf(sessionId: string): (() => string | null) | undefined {
+    return this.captures.get(sessionId);
+  }
+
+  /**
+   * After an answer went out, read the pane once more and open a new item for the dialog's next
+   * step, if it is still on screen: an AskUserQuestion's next question, a ticked box, or its
+   * review screen (see FOLLOW_UP_DELAY_MS). The new item copies the answered one's hook fields.
+   *
+   * A frame counts as the next step only when it looks like a dialog ({@link looksLikeOpenDialog}),
+   * shows no working line, and shows no composer (`isComposer`). A frame with none of those is
+   * read once more, at twice the delay, in case the next step was not painted yet. Once the dialog is gone, the composer is back or the turn
+   * runs, and a numbered list the agent printed above the composer must never become an item
+   * whose digits would then be typed into that composer. A new hook item that arrived meanwhile
+   * wins, and so does a stopped inbox.
+   */
+  followUp(
+    answered: ApprovalItem,
+    capture: () => string | null,
+    isComposer: (frame: string) => boolean,
+    attempt = 0
+  ): void {
+    if (this.stopped || answered.kind === 'idle') return;
+    const timer = setTimeout(
+      () => {
+        this.followUpTimers.delete(timer);
+        if (this.stopped || this.items.has(answered.sessionId)) return;
+        let raw: string | null = null;
+        try {
+          raw = capture();
+        } catch {
+          return;
+        }
+        const context = normalizeCapturedFrame(raw);
+        if (!context || CLAUDE_WORKING_LINE_PATTERN.test(context) || isComposer(context)) return;
+        if (!looksLikeOpenDialog(context)) {
+          // Neither the composer nor a working line nor a dialog: the next step may not be painted
+          // yet. One more read, so a slow paint does not leave a dialog with no card.
+          if (attempt === 0) this.followUp(answered, capture, isComposer, 1);
+          return;
+        }
+        this.notePrompt({
+          sessionId: answered.sessionId,
+          sessionName: answered.sessionName,
+          kind: answered.kind,
+          toolName: answered.toolName,
+          toolSummary: answered.toolSummary,
+          message: answered.message,
+          cwd: answered.cwd,
+          capture,
+        });
+      },
+      FOLLOW_UP_DELAY_MS * (attempt + 1)
+    );
+    this.followUpTimers.set(timer, answered.sessionId);
+  }
+
+  /**
+   * Open an item for a dialog that is already on screen, as the server does for each restored
+   * session at boot. The inbox lives in memory, and Claude Code fires its hook once, when the
+   * dialog opens, so a dialog left open across a restart would otherwise reach no card.
+   *
+   * A numbered list in Claude's own answer parses as options too, so the frame must also look
+   * like a dialog ({@link looksLikeOpenDialog}), with no composer and no working line. Answering re-reads the pane anyway, as for every item. Returns the item, or
+   * undefined when the session has one already or the screen shows no dialog.
+   */
+  noteDialogOnScreen(args: {
+    sessionId: string;
+    sessionName: string;
+    capture: () => string | null;
+    isComposer: (frame: string) => boolean;
+  }): ApprovalItem | undefined {
+    if (this.stopped || this.items.has(args.sessionId)) return undefined;
+    let raw: string | null = null;
+    try {
+      raw = args.capture();
+    } catch {
+      return undefined;
+    }
+    const context = normalizeCapturedFrame(raw);
+    if (!context || CLAUDE_WORKING_LINE_PATTERN.test(context) || args.isComposer(context)) return undefined;
+    if (!looksLikeOpenDialog(context)) return undefined;
+    return this.notePrompt({
+      sessionId: args.sessionId,
+      sessionName: args.sessionName,
+      kind: 'permission',
+      capture: args.capture,
+    });
+  }
+
+  /** Drop the pending follow-up reads, of one session or of all (tests, a deleted session). */
+  cancelFollowUps(sessionId?: string): void {
+    for (const [timer, owner] of this.followUpTimers) {
+      if (sessionId !== undefined && owner !== sessionId) continue;
+      clearTimeout(timer);
+      this.followUpTimers.delete(timer);
+    }
   }
 
   /**
@@ -497,6 +932,7 @@ export class ApprovalInbox {
     this.stopped = true;
     for (const timers of this.itemTimers.values()) for (const timer of timers) clearTimeout(timer);
     this.itemTimers.clear();
+    this.cancelFollowUps();
     this.items.clear();
     this.captures.clear();
   }
@@ -529,7 +965,7 @@ export class ApprovalInbox {
     item.context = context;
     // Idle prompts are not dialogs; never offer digit answers for them.
     if (item.kind === 'idle') return;
-    const options = parseDialogOptions(context);
+    const dialog = parseDialog(context, raw);
     // ⚠️ ADD-ONLY: a re-capture that parses NOTHING must never erase options a
     // previous capture found. Claude Code delays the Notification hook behind
     // the dialog (measured 6s here, up to ~30s), so the 600ms re-capture very
@@ -544,7 +980,7 @@ export class ApprovalInbox {
     // answer, typing a bare `1` into a composer with no dialog under it.
     // Keeping the parse means a later capture is CONCLUSIVE: options present +
     // fresh frame without them == answered in the terminal.
-    if (options) item.options = options;
+    if (dialog) applyDialog(item, dialog, raw);
   }
 
   private remove(item: ApprovalItem, resolution: ApprovalResolution): void {
@@ -560,6 +996,20 @@ export class ApprovalInbox {
   private isExpired(item: ApprovalItem): boolean {
     return Date.now() - item.createdAt > ITEM_TTL_MS;
   }
+}
+
+/** Copy a parse onto an item. The fields go together, so a new parse never mixes with an old one. */
+function applyDialog(item: ApprovalItem, dialog: ParsedDialog, raw: string | null): void {
+  item.options = dialog.options;
+  if (dialog.question) item.question = dialog.question;
+  else delete item.question;
+  if (dialog.tabbed) item.tabbed = true;
+  else delete item.tabbed;
+  if (dialog.preface) item.preface = dialog.preface;
+  else delete item.preface;
+  const step = dialog.tabbed ? parseQuestionStep(raw) : undefined;
+  if (step) item.step = step;
+  else delete item.step;
 }
 
 function sessionIdOf(itemId: string): string {
