@@ -80,8 +80,9 @@ export interface ClaudeResponseTranscript {
 
 interface ClaudeTranscriptEntry {
   type?: string;
-  // Every conversation row names the row it follows. The file keeps a branch the user left with
-  // `/rewind`, and the next prompt names a row from before it (ClaudeResponseParser).
+  // Every conversation row names the row it follows; the first prompt of a conversation names
+  // none (null). The file keeps a branch the user left with `/rewind`, and the next prompt names
+  // a row from before it (ClaudeResponseParser).
   uuid?: string;
   parentUuid?: string | null;
   timestamp?: string;
@@ -160,6 +161,19 @@ const IDLE_COMPACTION_NOTICE = /^Compacted while idle\b/;
 
 /** The typed command that runs a manual compaction, with or without instructions. */
 const COMPACT_COMMAND = /^\/compact(?:\s|$)/;
+
+/**
+ * The key a prompt with no parent keeps its state under: the first prompt of a conversation, and
+ * the prompt that replaces it after a rewind to it.
+ */
+const ROOT_BRANCH_POINT = '\0root';
+
+/** Whether a user row is a prompt the user sent with no text in it (an image alone), not a tool result. */
+function isPromptWithoutText(entry: ClaudeTranscriptEntry): boolean {
+  const content = entry.message?.content;
+  if (entry.isMeta || !Array.isArray(content) || content.length === 0) return false;
+  return !content.some((block) => (block as { type?: unknown } | null)?.type === 'tool_result');
+}
 
 /** The parser's state just before a prompt, kept to go back to when the user rewinds past it. */
 interface BranchPoint {
@@ -295,7 +309,12 @@ export class ClaudeResponseParser {
    * state before this prompt is kept under the row it follows, and that row is returned.
    */
   private followBranch(entry: ClaudeTranscriptEntry): string | null {
-    const parent = typeof entry.parentUuid === 'string' && entry.parentUuid ? entry.parentUuid : null;
+    const parent =
+      entry.parentUuid === null
+        ? ROOT_BRANCH_POINT
+        : typeof entry.parentUuid === 'string' && entry.parentUuid
+          ? entry.parentUuid
+          : null;
     const uuid = typeof entry.uuid === 'string' && entry.uuid ? entry.uuid : null;
     if (!parent || !uuid || this.promptUuids.has(uuid)) return null;
     this.promptUuids.add(uuid);
@@ -312,9 +331,9 @@ export class ClaudeResponseParser {
       });
       return parent;
     }
-    if (parent === this.lastRowUuid || point.count > this.messages.length) return null;
-    // A new array, never a truncation: an earlier answer and a clone share the old one.
-    this.messages = this.messages.slice(0, point.count);
+    if (parent === this.lastRowUuid) return null;
+    // `result()` and `clone()` copy the array, so no earlier answer sees it shrink.
+    this.messages.length = point.count;
     if (point.compaction) this.messages.push(point.compaction);
     this.turn = point.turn;
     this.keepAliveTurn = point.keepAliveTurn;
@@ -337,8 +356,11 @@ export class ClaudeResponseParser {
     } catch {
       return;
     }
+    // A prompt row seen again is a replay: it says nothing about where the conversation is now.
+    const uuid = !entry.isSidechain && typeof entry.uuid === 'string' && entry.uuid ? entry.uuid : null;
+    const replay = uuid !== null && this.promptUuids.has(uuid);
     this.feedEntry(entry);
-    if (!entry.isSidechain && typeof entry.uuid === 'string' && entry.uuid) this.lastRowUuid = entry.uuid;
+    if (uuid && !replay) this.lastRowUuid = uuid;
   }
 
   private feedEntry(entry: ClaudeTranscriptEntry): void {
@@ -461,7 +483,10 @@ export class ClaudeResponseParser {
       }
       // A tool_result block has no text block and naturally drops out here, except the result
       // of an AskUserQuestion: the user chose those answers, so they are drawn as the user's.
+      // A prompt with no text (an image alone) is not drawn, but it can still be the one that
+      // follows a rewind.
       if (!text) {
+        if (isPromptWithoutText(entry)) this.followBranch(entry);
         const answers = entry.isMeta ? null : questionAnswersText(entry);
         if (answers && !this.currentUserFragments.has(answers)) {
           this.pushUserMessage(answers, entry.timestamp, false, true);
