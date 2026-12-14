@@ -51,8 +51,16 @@ const CHAT_CHANGES_WIDTH_KEY = 'codeman-chat-changes-width';
 const CHAT_CHANGES_WIDTH_DEFAULT = 440;
 const CHAT_CHANGES_WIDTH_MIN = 300;
 const CHAT_CHANGES_CONVERSATION_MIN = 360;
-/** One arrow key press on the resize handle; with Shift, four times as much. */
+/** One arrow key press on a resize handle; with Shift, four times as much. */
 const CHAT_CHANGES_WIDTH_STEP = 16;
+/**
+ * The panel's file list and the diff under it share its height. The list's share is kept per
+ * device as a fraction, so it holds when the window's height changes; each side keeps a minimum.
+ */
+const CHAT_CHANGES_SPLIT_KEY = 'codeman-chat-changes-split';
+const CHAT_CHANGES_SPLIT_DEFAULT = 0.4;
+const CHAT_CHANGES_LIST_MIN = 72;
+const CHAT_CHANGES_DIFF_MIN = 120;
 
 /**
  * Pure helpers, kept apart so the tests exercise the shipped code.
@@ -158,6 +166,17 @@ const CodemanChatChanges = {
     const w = typeof wanted === 'number' && !Number.isNaN(wanted) ? Math.round(wanted) : CHAT_CHANGES_WIDTH_DEFAULT;
     const max = Number.isFinite(total) && total > 0 ? total - CHAT_CHANGES_CONVERSATION_MIN : Infinity;
     return Math.max(CHAT_CHANGES_WIDTH_MIN, Math.min(w, max));
+  },
+
+  /**
+   * The file list's height for a wanted height in a panel body `total` pixels tall: at least
+   * CHAT_CHANGES_LIST_MIN, and at most what leaves the diff CHAT_CHANGES_DIFF_MIN. A body too short
+   * for both gets the list's minimum.
+   */
+  clampSplit(wanted, total) {
+    const h = typeof wanted === 'number' && !Number.isNaN(wanted) ? Math.round(wanted) : 0;
+    const max = Number.isFinite(total) && total > 0 ? total - CHAT_CHANGES_DIFF_MIN : Infinity;
+    return Math.max(CHAT_CHANGES_LIST_MIN, Math.min(h, max));
   },
 
   diffRows(text) {
@@ -266,47 +285,124 @@ Object.assign(CodemanApp.prototype, {
   },
 
   /**
-   * The panel's left edge is a separator: drag it, press the arrow keys on it, or double-click it
-   * to go back to the default width. The panel sits at the inline end, so in a right-to-left page
-   * it is on the left and the directions flip.
+   * Makes `handle` a separator that a pointer drag and the keyboard move. `axis` is 'x' or 'y';
+   * `grow` is the pointer movement, in pixels, that grows what the handle sizes by one pixel
+   * (-1 when moving left or up grows it). `size()` reads the current size, `apply(px, save)` sets
+   * one, and a double-click calls `reset()`. Arrow keys step by CHAT_CHANGES_WIDTH_STEP along the
+   * axis, Home and End go to the smallest and largest size.
    */
-  _chatChangesBindResize(handle, panel) {
-    const view = this._chatView;
-    const sign = () => (getComputedStyle(view.root).direction === 'rtl' ? -1 : 1);
+  _chatChangesBindDrag(handle, { axis, grow, size, apply, reset }) {
     let drag = null;
     const end = (ev) => {
       if (!drag || ev.pointerId !== drag.id) return;
       drag = null;
-      document.body.classList.remove('chat-changes-resizing');
+      document.body.classList.remove('chat-changes-resizing', `chat-changes-resizing--${axis}`);
       handle.classList.remove('chat-changes-resize--active');
-      this._chatChangesApplyWidth(panel.getBoundingClientRect().width, { save: true });
+      apply(size(), true);
     };
+    const at = (ev) => (axis === 'x' ? ev.clientX : ev.clientY);
     handle.addEventListener('pointerdown', (ev) => {
       if (ev.button !== 0) return;
       ev.preventDefault();
-      drag = { id: ev.pointerId, x: ev.clientX, width: panel.getBoundingClientRect().width, sign: sign() };
+      drag = { id: ev.pointerId, from: at(ev), size: size(), grow: grow() };
       handle.setPointerCapture?.(ev.pointerId);
-      document.body.classList.add('chat-changes-resizing');
+      document.body.classList.add('chat-changes-resizing', `chat-changes-resizing--${axis}`);
       handle.classList.add('chat-changes-resize--active');
     });
     handle.addEventListener('pointermove', (ev) => {
       if (!drag || ev.pointerId !== drag.id) return;
-      this._chatChangesApplyWidth(drag.width + (drag.x - ev.clientX) * drag.sign);
+      apply(drag.size + (at(ev) - drag.from) * drag.grow, false);
     });
     handle.addEventListener('pointerup', end);
     handle.addEventListener('pointercancel', end);
-    handle.addEventListener('dblclick', () => this._chatChangesApplyWidth(null, { save: true }));
+    handle.addEventListener('dblclick', () => reset());
     handle.addEventListener('keydown', (ev) => {
       const step = CHAT_CHANGES_WIDTH_STEP * (ev.shiftKey ? 4 : 1);
-      const now = panel.getBoundingClientRect().width;
+      const back = axis === 'x' ? 'ArrowLeft' : 'ArrowUp';
+      const fwd = axis === 'x' ? 'ArrowRight' : 'ArrowDown';
       let wanted;
-      if (ev.key === 'ArrowLeft') wanted = now + step * sign();
-      else if (ev.key === 'ArrowRight') wanted = now - step * sign();
-      else if (ev.key === 'Home') wanted = CHAT_CHANGES_WIDTH_MIN;
+      if (ev.key === back) wanted = size() - step * grow();
+      else if (ev.key === fwd) wanted = size() + step * grow();
+      else if (ev.key === 'Home') wanted = 0;
       else if (ev.key === 'End') wanted = Infinity;
       else return;
       ev.preventDefault();
-      this._chatChangesApplyWidth(wanted, { save: true });
+      apply(wanted, true);
+    });
+  },
+
+  /**
+   * The panel's left edge: it sits at the inline end, so dragging toward the start widens it, and
+   * in a right-to-left page it is on the left and the direction flips.
+   */
+  _chatChangesBindResize(handle, panel) {
+    const view = this._chatView;
+    this._chatChangesBindDrag(handle, {
+      axis: 'x',
+      grow: () => (getComputedStyle(view.root).direction === 'rtl' ? 1 : -1),
+      size: () => panel.getBoundingClientRect().width,
+      apply: (px, save) => this._chatChangesApplyWidth(px, { save }),
+      reset: () => this._chatChangesApplyWidth(null, { save: true }),
+    });
+  },
+
+  /** The share of the panel body's height that the file list had on this device, or null. */
+  _chatChangesStoredSplit() {
+    try {
+      const f = Number(localStorage.getItem(CHAT_CHANGES_SPLIT_KEY));
+      return Number.isFinite(f) && f > 0 && f < 1 ? f : null;
+    } catch {
+      return null;
+    }
+  },
+
+  /**
+   * Sets the file list's height from a wanted height in pixels (null: the default share) and, when
+   * `save`, remembers its share of the body on this device. The list is sized as a share, so it
+   * follows the window's height.
+   */
+  _chatChangesApplySplit(wantedPx, { save = false } = {}) {
+    const view = this._chatView;
+    const body = view?.changesBody;
+    if (!body) return;
+    // The share is of the whole body, as the CSS flex-basis reads it; the limits leave room for the line.
+    const height = body.getBoundingClientRect().height;
+    const total = height - view.changesSplit.getBoundingClientRect().height;
+    const share =
+      wantedPx === null || !(height > 0)
+        ? CHAT_CHANGES_SPLIT_DEFAULT
+        : CodemanChatChanges.clampSplit(wantedPx, total) / height;
+    body.style.setProperty('--chat-changes-list-share', `${(share * 100).toFixed(2)}%`);
+    const handle = view.changesSplit;
+    handle.setAttribute('aria-valuenow', String(Math.round(share * height)));
+    handle.setAttribute('aria-valuemin', String(CHAT_CHANGES_LIST_MIN));
+    handle.setAttribute('aria-valuemax', String(CodemanChatChanges.clampSplit(Infinity, total)));
+    if (!save) return;
+    try {
+      if (wantedPx === null) localStorage.removeItem(CHAT_CHANGES_SPLIT_KEY);
+      else localStorage.setItem(CHAT_CHANGES_SPLIT_KEY, share.toFixed(4));
+    } catch {
+      /* private window: the split still holds for this page */
+    }
+  },
+
+  /** Sets the list's share of the body directly (null: the default), for a stored share. */
+  _chatChangesApplySplitShare(share) {
+    const body = this._chatView?.changesBody;
+    if (!body) return;
+    if (share === null) body.style.removeProperty('--chat-changes-list-share');
+    else body.style.setProperty('--chat-changes-list-share', `${(share * 100).toFixed(2)}%`);
+  },
+
+  /** The line between the file list and the diff: dragging down gives the list more height. */
+  _chatChangesBindSplit(handle) {
+    const view = this._chatView;
+    this._chatChangesBindDrag(handle, {
+      axis: 'y',
+      grow: () => 1,
+      size: () => view.changesList.getBoundingClientRect().height,
+      apply: (px, save) => this._chatChangesApplySplit(px, { save }),
+      reset: () => this._chatChangesApplySplit(null, { save: true }),
     });
   },
 
@@ -555,6 +651,15 @@ Object.assign(CodemanApp.prototype, {
       if (s.tab === 'git') this._chatChangesRefreshGit();
     });
     const body = this._chatChangesEl('div', 'chat-changes-panel-body');
+    const listPane = this._chatChangesEl('div', 'chat-changes-pane chat-changes-pane--list');
+    const split = this._chatChangesEl('div', 'chat-changes-hsplit');
+    split.setAttribute('role', 'separator');
+    split.setAttribute('aria-orientation', 'horizontal');
+    split.setAttribute('aria-label', this._chatViewT('Resize the file list'));
+    split.title = this._chatViewT('Drag to resize. Double-click for the default height.');
+    split.tabIndex = 0;
+    const diffPane = this._chatChangesEl('div', 'chat-changes-pane chat-changes-pane--diff');
+    body.append(listPane, split, diffPane);
     const resize = this._chatChangesEl('div', 'chat-changes-resize');
     resize.setAttribute('role', 'separator');
     resize.setAttribute('aria-orientation', 'vertical');
@@ -578,9 +683,13 @@ Object.assign(CodemanApp.prototype, {
       changesTabAgent: tabAgent,
       changesTabGit: tabGit,
       changesBody: body,
+      changesList: listPane,
+      changesSplit: split,
+      changesDiff: diffPane,
       changesResize: resize,
     });
     this._chatChangesBindResize(resize, panel);
+    this._chatChangesBindSplit(split);
   },
 
   /** The button sits left of the Chat / Terminal switch while that shows, else in its place. */
@@ -615,6 +724,7 @@ Object.assign(CodemanApp.prototype, {
     view.changesBtn.setAttribute('aria-expanded', String(!!open));
     if (open) {
       this._chatChangesApplyWidth(this._chatChangesStoredWidth());
+      this._chatChangesApplySplitShare(this._chatChangesStoredSplit());
       this._chatChangesRenderPanel();
       if (s.tab === 'git') this._chatChangesRefreshGit();
     }
@@ -885,10 +995,21 @@ Object.assign(CodemanApp.prototype, {
       btn.classList.toggle('chat-changes-tab--on', s.tab === tab);
       btn.setAttribute('aria-selected', String(s.tab === tab));
     }
-    const scrollTop = view.changesBody.scrollTop;
     const nodes = s.tab === 'git' ? this._chatChangesGitNodes() : this._chatChangesAgentNodes();
-    view.changesBody.replaceChildren(...nodes);
-    view.changesBody.scrollTop = scrollTop;
+    // Everything from the selected file's head on is the diff side; the rest is the list side.
+    const cut = nodes.findIndex((n) => n.classList?.contains('chat-changes-sel-head'));
+    const listNodes = cut < 0 ? nodes : nodes.slice(0, cut);
+    const diffNodes = cut < 0 ? [] : nodes.slice(cut);
+    const selKey = diffNodes.length ? `${s.tab}:${diffNodes[0].querySelector('.chat-changes-sel-path')?.title}` : '';
+    const listTop = view.changesList.scrollTop;
+    const diffTop = view.changesDiff.scrollTop;
+    view.changesList.replaceChildren(...listNodes);
+    view.changesDiff.replaceChildren(...diffNodes);
+    view.changesList.scrollTop = listTop;
+    // Another file's diff starts at its top; a redraw of the same one keeps its place.
+    view.changesDiff.scrollTop = selKey === s.panelSelKey ? diffTop : 0;
+    s.panelSelKey = selKey;
+    view.changesBody.classList.toggle('chat-changes-panel-body--split', diffNodes.length > 0);
   },
 
   _chatChangesAgentNodes() {

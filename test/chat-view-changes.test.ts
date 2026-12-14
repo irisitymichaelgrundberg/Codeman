@@ -13,6 +13,8 @@
  * - The Changes panel lists the edits of the last 5 turns newest first until "Show older edits" reads
  *   and lists every edit, filters subagent edits on request, and
  *   its Uncommitted tab reads the Git panel's routes with the repository, path and kind git gave.
+ * - The panel's width and the split between its file list and diff move by drag, arrow keys and
+ *   Home/End, stay within their limits, are kept on this device, and reset on double-click.
  *
  * The real constants.js, chat-view.js and chat-view-changes.js run inside a JSDOM window.
  *
@@ -48,6 +50,7 @@ type Helpers = {
   ): Array<{ path: string; added: number; removed: number; created: boolean; agentIds: string[]; entries: Entry[] }>;
   diffRows(text: string): Array<{ kind: string; o: string; n: string; text: string }>;
   clampWidth(wanted: number, total: number): number;
+  clampSplit(wanted: number, total: number): number;
 };
 
 const at = (hms: string) => Date.parse(`2026-12-14T${hms}Z`);
@@ -481,5 +484,96 @@ describe('"Show older edits"', () => {
     expect(view.changesBody.querySelector('.chat-changes-note')!.textContent).toBe(
       'No file changes in the last 5 turns.'
     );
+  });
+});
+
+describe('the split between the file list and the diff', () => {
+  const rect = (height: number) => ({ width: 400, height, top: 0, left: 0, right: 400, bottom: height, x: 0, y: 0 });
+
+  it('keeps the list at least 72 px tall and the diff at least 120 px', () => {
+    const { helpers } = load();
+    expect(helpers.clampSplit(300, 700)).toBe(300);
+    expect(helpers.clampSplit(10, 700)).toBe(72);
+    expect(helpers.clampSplit(690, 700)).toBe(580);
+    expect(helpers.clampSplit(Infinity, 700)).toBe(580);
+    expect(helpers.clampSplit(300, 150)).toBe(72);
+  });
+
+  it('puts the list above the line and the selected file with its diff below, in panes of their own', async () => {
+    const { app } = load();
+    await showChat(app);
+    const view = app._chatView;
+    view.changesBtn.click();
+    const body = view.changesBody as HTMLElement;
+    expect([...body.children].map((c) => c.className)).toEqual([
+      'chat-changes-pane chat-changes-pane--list',
+      'chat-changes-hsplit',
+      'chat-changes-pane chat-changes-pane--diff',
+    ]);
+    expect(body.classList.contains('chat-changes-panel-body--split')).toBe(true);
+    expect(view.changesList.querySelector('.chat-changes-list')).not.toBeNull();
+    expect(view.changesList.querySelector('.chat-changes-sel-head')).toBeNull();
+    expect(view.changesDiff.firstElementChild.className).toBe('chat-changes-sel-head');
+    const split = view.changesSplit as HTMLElement;
+    expect(split.getAttribute('role')).toBe('separator');
+    expect(split.getAttribute('aria-orientation')).toBe('horizontal');
+    expect(split.tabIndex).toBe(0);
+  });
+
+  it('starts another file at the top of its diff, and keeps the place on a redraw of the same one', async () => {
+    const { app } = load();
+    await showChat(app);
+    const view = app._chatView;
+    view.changesBtn.click();
+    const diff = view.changesDiff as HTMLElement;
+    let top = 0;
+    Object.defineProperty(diff, 'scrollTop', { get: () => top, set: (v: number) => (top = v), configurable: true });
+    top = 250;
+    app._chatChangesRenderPanel();
+    expect(top).toBe(250);
+    (view.changesList.querySelectorAll('.chat-changes-row--list')[1] as HTMLButtonElement).click();
+    expect(top).toBe(0);
+  });
+
+  it('without a selected file, the list takes the whole height', async () => {
+    const { app } = load({ entries: [] });
+    await showChat(app);
+    const view = app._chatView;
+    view.changesBtn.click();
+    expect(view.changesBody.classList.contains('chat-changes-panel-body--split')).toBe(false);
+    expect(view.changesDiff.childElementCount).toBe(0);
+  });
+
+  it('moves with the arrow keys, keeps the share on this device, and double-click resets', async () => {
+    const { win, app } = load();
+    await showChat(app);
+    const view = app._chatView;
+    view.changesBtn.click();
+    view.changesBody.getBoundingClientRect = () => rect(709);
+    view.changesSplit.getBoundingClientRect = () => rect(9);
+    let list = 280;
+    view.changesList.getBoundingClientRect = () => rect(list);
+    const split = view.changesSplit as HTMLElement;
+    const share = () => view.changesBody.style.getPropertyValue('--chat-changes-list-share');
+    // Down gives the list more height; the share is of the whole body, as the CSS reads it.
+    split.dispatchEvent(new win.KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true }));
+    expect(share()).toBe(`${((296 / 709) * 100).toFixed(2)}%`);
+    expect(win.localStorage.getItem('codeman-chat-changes-split')).toBe((296 / 709).toFixed(4));
+    list = 296;
+    split.dispatchEvent(new win.KeyboardEvent('keydown', { key: 'ArrowUp', shiftKey: true, bubbles: true }));
+    expect(share()).toBe(`${((232 / 709) * 100).toFixed(2)}%`);
+    split.dispatchEvent(new win.KeyboardEvent('keydown', { key: 'End', bubbles: true }));
+    expect(share()).toBe(`${((580 / 709) * 100).toFixed(2)}%`);
+    expect(split.getAttribute('aria-valuemax')).toBe('580');
+
+    // Closed and opened again, the panel keeps the share this device chose.
+    view.changesBtn.click();
+    view.changesBody.style.removeProperty('--chat-changes-list-share');
+    view.changesBtn.click();
+    expect(share()).toBe(`${((580 / 709) * 100).toFixed(2)}%`);
+
+    split.dispatchEvent(new win.MouseEvent('dblclick', { bubbles: true }));
+    expect(share()).toBe('40.00%');
+    expect(win.localStorage.getItem('codeman-chat-changes-split')).toBeNull();
   });
 });

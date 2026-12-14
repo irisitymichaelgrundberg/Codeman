@@ -250,6 +250,8 @@
     Uncommitted: '未提交',
     'Close the Changes panel': '关闭更改面板',
     'Resize the Changes panel': '调整更改面板的宽度',
+    'Resize the file list': '调整文件列表的高度',
+    'Drag to resize. Double-click for the default height.': '拖动以调整高度。双击恢复默认高度。',
     'Drag to resize. Double-click for the default width.': '拖动以调整宽度。双击恢复默认宽度。',
     'Claude changed 1 file': 'Claude 更改了 1 个文件',
     'Claude changed {n} files': 'Claude 更改了 {n} 个文件',
