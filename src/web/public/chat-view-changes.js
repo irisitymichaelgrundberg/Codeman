@@ -58,6 +58,8 @@ const CHAT_CHANGES_WIDTH_STEP = 16;
  * device as a fraction, so it holds when the window's height changes; each side keeps a minimum.
  */
 const CHAT_CHANGES_SPLIT_KEY = 'codeman-chat-changes-split';
+/** Whether the reader left the panel open, so it opens again after a reload and in other sessions. */
+const CHAT_CHANGES_OPEN_KEY = 'codeman-chat-changes-open';
 const CHAT_CHANGES_SPLIT_DEFAULT = 0.4;
 const CHAT_CHANGES_LIST_MIN = 72;
 const CHAT_CHANGES_DIFF_MIN = 120;
@@ -346,6 +348,16 @@ Object.assign(CodemanApp.prototype, {
     });
   },
 
+  /** Whether the reader last left the panel open ('1') or closed ('0') on this device; null if never. */
+  _chatChangesStoredOpen() {
+    try {
+      const v = localStorage.getItem(CHAT_CHANGES_OPEN_KEY);
+      return v === '1' ? true : v === '0' ? false : null;
+    } catch {
+      return null;
+    }
+  },
+
   /** The share of the panel body's height that the file list had on this device, or null. */
   _chatChangesStoredSplit() {
     try {
@@ -434,7 +446,7 @@ Object.assign(CodemanApp.prototype, {
         openTurns: new Set(),
         openFiles: new Set(),
         unfolded: new Set(),
-        panelOpen: s?.panelOpen || false,
+        panelOpen: this._chatChangesStoredOpen() ?? s?.panelOpen ?? false,
         tab: s?.tab || 'agent',
         selAgent: null,
         showOlder: false,
@@ -618,7 +630,7 @@ Object.assign(CodemanApp.prototype, {
     btn.append(label, count);
     btn.addEventListener('click', () => {
       const s = this._chatChanges;
-      if (s) this._chatChangesSetPanel(!s.panelOpen);
+      if (s) this._chatChangesSetPanel(!s.panelOpen, { remember: true });
     });
     view.toggle.parentNode.append(btn);
 
@@ -640,7 +652,7 @@ Object.assign(CodemanApp.prototype, {
     close.setAttribute('aria-label', this._chatViewT('Close the Changes panel'));
     close.innerHTML =
       '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>';
-    close.addEventListener('click', () => this._chatChangesSetPanel(false));
+    close.addEventListener('click', () => this._chatChangesSetPanel(false, { remember: true }));
     tabs.append(tabAgent, tabGit, close);
     tabs.addEventListener('click', (ev) => {
       const tab = ev.target.closest?.('.chat-changes-tab');
@@ -671,7 +683,7 @@ Object.assign(CodemanApp.prototype, {
     panel.addEventListener('keydown', (ev) => {
       if (ev.key === 'Escape') {
         ev.stopPropagation();
-        this._chatChangesSetPanel(false);
+        this._chatChangesSetPanel(false, { remember: true });
         view.changesBtn.focus();
       }
     });
@@ -713,11 +725,22 @@ Object.assign(CodemanApp.prototype, {
         : this._chatViewT('Claude changed {n} files', { n: String(n) });
   },
 
-  _chatChangesSetPanel(open) {
+  /**
+   * Opens or closes the panel. `remember` is set when the reader opened or closed it, so the next
+   * page load and the next session shown in Chat open it the same way.
+   */
+  _chatChangesSetPanel(open, { remember = false } = {}) {
     const view = this._chatView;
     const s = this._chatChanges;
     if (!view?.changesPanel || !s) return;
     s.panelOpen = !!open;
+    if (remember) {
+      try {
+        localStorage.setItem(CHAT_CHANGES_OPEN_KEY, open ? '1' : '0');
+      } catch {
+        /* private window: the panel still opens and closes for this page */
+      }
+    }
     view.changesPanel.hidden = !open;
     view.root.classList.toggle('chat-view--changes-open', !!open);
     view.changesBtn.classList.toggle('chat-view-changes-btn--on', !!open);
@@ -825,7 +848,7 @@ Object.assign(CodemanApp.prototype, {
       // A turn older than the latest ones is listed only with the older edits.
       const shown = new Set(this._chatChangesShownEntries().map((e) => e.id));
       if (!entries.every((e) => shown.has(e.id))) s.showOlder = true;
-      this._chatChangesSetPanel(true);
+      this._chatChangesSetPanel(true, { remember: true });
     });
     list.append(panelLink);
     block.replaceChildren(toggle, list);

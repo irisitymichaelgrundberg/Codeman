@@ -145,7 +145,8 @@ first; check **Show older edits** to list every edit of the session. **Uncommitt
 made by shell commands and by you. Drag the panel's left edge to make it wider or narrower. The file list
 and the selected file's diff scroll separately, and dragging the line between them shares the height
 differently. This browser remembers both, and a double-click on an edge or a line goes back to the
-default. Docker cases
+default. It also remembers whether you left the panel open: an open panel opens again after a
+reload and in every session you open in Chat. Docker cases
 show no changed files.
 
 Most header chips default to off. The stock desktop header is system stats, File Viewer, Tiles, and the gear.

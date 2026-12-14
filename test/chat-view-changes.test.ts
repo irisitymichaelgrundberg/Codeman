@@ -15,6 +15,7 @@
  *   its Uncommitted tab reads the Git panel's routes with the repository, path and kind git gave.
  * - The panel's width and the split between its file list and diff move by drag, arrow keys and
  *   Home/End, stay within their limits, are kept on this device, and reset on double-click.
+ * - The panel opens as the reader last left it, after a reload and in the next session shown.
  *
  * The real constants.js, chat-view.js and chat-view-changes.js run inside a JSDOM window.
  *
@@ -575,5 +576,49 @@ describe('the split between the file list and the diff', () => {
     split.dispatchEvent(new win.MouseEvent('dblclick', { bubbles: true }));
     expect(share()).toBe('40.00%');
     expect(win.localStorage.getItem('codeman-chat-changes-split')).toBeNull();
+  });
+});
+
+describe('the open or closed panel', () => {
+  it('opens again after a reload when the reader left it open, and stays closed once closed', async () => {
+    const first = load();
+    await showChat(first.app);
+    const view = first.app._chatView;
+    expect(view.changesPanel.hidden).toBe(true);
+    view.changesBtn.click();
+    expect(first.win.localStorage.getItem('codeman-chat-changes-open')).toBe('1');
+
+    // A new page with this device's storage: the panel opens by itself.
+    const second = load();
+    second.win.localStorage.setItem('codeman-chat-changes-open', '1');
+    await showChat(second.app);
+    expect(second.app._chatView.changesPanel.hidden).toBe(false);
+    expect(second.app._chatView.changesBtn.getAttribute('aria-expanded')).toBe('true');
+
+    (second.app._chatView.changesPanel.querySelector('.chat-changes-close') as HTMLButtonElement).click();
+    expect(second.win.localStorage.getItem('codeman-chat-changes-open')).toBe('0');
+    const third = load();
+    third.win.localStorage.setItem('codeman-chat-changes-open', '0');
+    await showChat(third.app);
+    expect(third.app._chatView.changesPanel.hidden).toBe(true);
+  });
+
+  it('opens in the next session shown in Chat as it was left in this one', async () => {
+    const { app } = load();
+    app.sessions.set('s6', { id: 's6', mode: 'claude', status: 'idle' });
+    await showChat(app);
+    app._chatView.changesBtn.click();
+    await showChat(app, 's6');
+    expect(app._chatChanges.sessionId).toBe('s6');
+    expect(app._chatView.changesPanel.hidden).toBe(false);
+  });
+
+  it('a Docker session hides the panel without changing what the reader chose', async () => {
+    const { win, app } = load();
+    await showChat(app);
+    app._chatView.changesBtn.click();
+    await showChat(app, 's5');
+    expect(app._chatView.changesPanel.hidden).toBe(true);
+    expect(win.localStorage.getItem('codeman-chat-changes-open')).toBe('1');
   });
 });
