@@ -46,6 +46,7 @@ type Helpers = {
     newestFirst?: boolean
   ): Array<{ path: string; added: number; removed: number; created: boolean; agentIds: string[]; entries: Entry[] }>;
   diffRows(text: string): Array<{ kind: string; o: string; n: string; text: string }>;
+  clampWidth(wanted: number, total: number): number;
 };
 
 const at = (hms: string) => Date.parse(`2026-12-14T${hms}Z`);
@@ -340,5 +341,54 @@ describe('the Changes panel', () => {
     expect([q.get('repo'), q.get('path'), q.get('kind')]).toEqual(['.', 'src/a.ts', 'unstaged']);
     (view.changesBody.querySelector('.chat-changes-sel-head .chat-changes-mini') as HTMLButtonElement).click();
     expect(app.openFilePreview).toHaveBeenCalledWith('/work/src/a.ts', 's1');
+  });
+});
+
+describe('resizing the Changes panel', () => {
+  it('keeps the panel at least 300 px wide and the conversation at least 360 px', () => {
+    const { helpers } = load();
+    expect(helpers.clampWidth(500, 1400)).toBe(500);
+    expect(helpers.clampWidth(100, 1400)).toBe(300);
+    expect(helpers.clampWidth(1300, 1400)).toBe(1040);
+    // A view too narrow for both gets the panel's minimum.
+    expect(helpers.clampWidth(500, 500)).toBe(300);
+    expect(helpers.clampWidth(Number.NaN, 1400)).toBe(440);
+  });
+
+  it('is a separator that the arrow keys move, remembered on this device, and double-click resets', async () => {
+    const { win, app } = load();
+    await showChat(app);
+    const view = app._chatView;
+    const panel = view.changesPanel as HTMLElement;
+    const rect = (width: number) => ({ width, height: 800, top: 0, left: 0, right: width, bottom: 800, x: 0, y: 0 });
+    view.root.getBoundingClientRect = () => rect(1400);
+    let width = 440;
+    panel.getBoundingClientRect = () => rect(width);
+    view.changesBtn.click();
+    const handle = view.changesResize as HTMLElement;
+    expect(handle.getAttribute('role')).toBe('separator');
+    expect(handle.getAttribute('aria-orientation')).toBe('vertical');
+    expect(handle.tabIndex).toBe(0);
+    expect(handle.getAttribute('aria-valuemax')).toBe('1040');
+
+    // The panel is on the right, so the left arrow widens it.
+    handle.dispatchEvent(new win.KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true }));
+    expect(panel.style.getPropertyValue('--chat-changes-width')).toBe('456px');
+    expect(win.localStorage.getItem('codeman-chat-changes-width')).toBe('456');
+    width = 456;
+    handle.dispatchEvent(new win.KeyboardEvent('keydown', { key: 'ArrowRight', shiftKey: true, bubbles: true }));
+    expect(panel.style.getPropertyValue('--chat-changes-width')).toBe('392px');
+    handle.dispatchEvent(new win.KeyboardEvent('keydown', { key: 'End', bubbles: true }));
+    expect(panel.style.getPropertyValue('--chat-changes-width')).toBe('1040px');
+
+    // Closed and opened again, the panel keeps the width this device chose.
+    view.changesBtn.click();
+    panel.style.removeProperty('--chat-changes-width');
+    view.changesBtn.click();
+    expect(panel.style.getPropertyValue('--chat-changes-width')).toBe('1040px');
+
+    handle.dispatchEvent(new win.MouseEvent('dblclick', { bubbles: true }));
+    expect(panel.style.getPropertyValue('--chat-changes-width')).toBe('');
+    expect(win.localStorage.getItem('codeman-chat-changes-width')).toBeNull();
   });
 });

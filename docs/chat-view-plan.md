@@ -375,7 +375,8 @@ per-device setting `chatViewChanges` turns it on, and it is off until a device t
 - A Changes button beside the Chat / Terminal switch, which opens a panel beside the
   conversation. Its first tab, "Claude's edits", lists every file Claude and its agents
   changed in the session, newest first, and shows each edit of the selected file. Its second
-  tab, "Uncommitted", shows the working tree against the last commit, from git.
+  tab, "Uncommitted", shows the working tree against the last commit, from git. Dragging the
+  panel's left edge changes its width, which the browser remembers.
 
 Claude's edits come from the Edit history store, through the routes the Edit history panel
 uses. The chat view asks for a read when it starts showing a session, after a tool that can

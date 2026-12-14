@@ -142,7 +142,9 @@ files Claude changed. Under each reply, a line such as "Changed 3 files +6 −6"
 files, and each file opens its diff. A **Changes** button at the top right opens a panel with two
 tabs. **Claude's edits** lists every file Claude and its agents changed in the session, newest
 first. **Uncommitted** shows what git reports as changed since the last commit, including changes
-made by shell commands and by you. Docker cases show no changed files.
+made by shell commands and by you. Drag the panel's left edge to make it wider or narrower; this
+browser remembers the width, and a double-click on the edge goes back to the default. Docker cases
+show no changed files.
 
 Most header chips default to off. The stock desktop header is system stats, File Viewer, Tiles, and the gear.
 **Header Stats Style** picks how the system stats and plan usage are drawn: *Compact*

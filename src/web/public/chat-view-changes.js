@@ -41,6 +41,14 @@ const CHAT_CHANGES_FOLD_ROWS = 40;
 const CHAT_CHANGES_FOLD_SHOW = 30;
 /** Per-device "Main agent only" filter of the panel (a viewer convenience, so plain localStorage). */
 const CHAT_CHANGES_MAIN_ONLY_KEY = 'codeman-chat-changes-main-only';
+/** Per-device width of the panel, set by dragging its left edge (plain localStorage, like the filter). */
+const CHAT_CHANGES_WIDTH_KEY = 'codeman-chat-changes-width';
+/** The panel's width before anyone drags it, its narrowest, and what it always leaves the conversation. */
+const CHAT_CHANGES_WIDTH_DEFAULT = 440;
+const CHAT_CHANGES_WIDTH_MIN = 300;
+const CHAT_CHANGES_CONVERSATION_MIN = 360;
+/** One arrow key press on the resize handle; with Shift, four times as much. */
+const CHAT_CHANGES_WIDTH_STEP = 16;
 
 /**
  * Pure helpers, kept apart so the tests exercise the shipped code.
@@ -126,6 +134,18 @@ const CodemanChatChanges = {
    * the old (`o`) and new (`n`) line numbers from the hunk headers. Git's file header lines before
    * the first hunk are dropped, except a "Binary files … differ" line.
    */
+  /**
+   * The panel width to use for a wanted width in a chat view `total` pixels wide: at least
+   * CHAT_CHANGES_WIDTH_MIN, and at most what leaves the conversation CHAT_CHANGES_CONVERSATION_MIN.
+   * A view too narrow for both gets the minimum.
+   */
+  clampWidth(wanted, total) {
+    // Infinity asks for the widest the view allows; only a missing number means the default.
+    const w = typeof wanted === 'number' && !Number.isNaN(wanted) ? Math.round(wanted) : CHAT_CHANGES_WIDTH_DEFAULT;
+    const max = Number.isFinite(total) && total > 0 ? total - CHAT_CHANGES_CONVERSATION_MIN : Infinity;
+    return Math.max(CHAT_CHANGES_WIDTH_MIN, Math.min(w, max));
+  },
+
   diffRows(text) {
     const rows = [];
     const lines = String(text || '').split('\n');
@@ -194,6 +214,86 @@ Object.assign(CodemanApp.prototype, {
     } catch {
       return false;
     }
+  },
+
+  /** The width this device chose for the panel, or null for the default. */
+  _chatChangesStoredWidth() {
+    try {
+      const w = Number(localStorage.getItem(CHAT_CHANGES_WIDTH_KEY));
+      return Number.isFinite(w) && w > 0 ? w : null;
+    } catch {
+      return null;
+    }
+  },
+
+  /** Sets the panel's width (null: the default) and remembers it on this device when `save`. */
+  _chatChangesApplyWidth(wanted, { save = false } = {}) {
+    const view = this._chatView;
+    const panel = view?.changesPanel;
+    if (!panel) return;
+    const total = view.root.getBoundingClientRect().width;
+    const width = CodemanChatChanges.clampWidth(wanted ?? CHAT_CHANGES_WIDTH_DEFAULT, total);
+    if (wanted === null) panel.style.removeProperty('--chat-changes-width');
+    else panel.style.setProperty('--chat-changes-width', `${width}px`);
+    const handle = view.changesResize;
+    handle.setAttribute('aria-valuenow', String(width));
+    handle.setAttribute('aria-valuemin', String(CHAT_CHANGES_WIDTH_MIN));
+    handle.setAttribute(
+      'aria-valuemax',
+      String(CodemanChatChanges.clampWidth(Infinity, total || CHAT_CHANGES_WIDTH_DEFAULT * 2))
+    );
+    if (!save) return;
+    try {
+      if (wanted === null) localStorage.removeItem(CHAT_CHANGES_WIDTH_KEY);
+      else localStorage.setItem(CHAT_CHANGES_WIDTH_KEY, String(width));
+    } catch {
+      /* private window: the width still holds for this page */
+    }
+  },
+
+  /**
+   * The panel's left edge is a separator: drag it, press the arrow keys on it, or double-click it
+   * to go back to the default width. The panel sits at the inline end, so in a right-to-left page
+   * it is on the left and the directions flip.
+   */
+  _chatChangesBindResize(handle, panel) {
+    const view = this._chatView;
+    const sign = () => (getComputedStyle(view.root).direction === 'rtl' ? -1 : 1);
+    let drag = null;
+    const end = (ev) => {
+      if (!drag || ev.pointerId !== drag.id) return;
+      drag = null;
+      document.body.classList.remove('chat-changes-resizing');
+      handle.classList.remove('chat-changes-resize--active');
+      this._chatChangesApplyWidth(panel.getBoundingClientRect().width, { save: true });
+    };
+    handle.addEventListener('pointerdown', (ev) => {
+      if (ev.button !== 0) return;
+      ev.preventDefault();
+      drag = { id: ev.pointerId, x: ev.clientX, width: panel.getBoundingClientRect().width, sign: sign() };
+      handle.setPointerCapture?.(ev.pointerId);
+      document.body.classList.add('chat-changes-resizing');
+      handle.classList.add('chat-changes-resize--active');
+    });
+    handle.addEventListener('pointermove', (ev) => {
+      if (!drag || ev.pointerId !== drag.id) return;
+      this._chatChangesApplyWidth(drag.width + (drag.x - ev.clientX) * drag.sign);
+    });
+    handle.addEventListener('pointerup', end);
+    handle.addEventListener('pointercancel', end);
+    handle.addEventListener('dblclick', () => this._chatChangesApplyWidth(null, { save: true }));
+    handle.addEventListener('keydown', (ev) => {
+      const step = CHAT_CHANGES_WIDTH_STEP * (ev.shiftKey ? 4 : 1);
+      const now = panel.getBoundingClientRect().width;
+      let wanted;
+      if (ev.key === 'ArrowLeft') wanted = now + step * sign();
+      else if (ev.key === 'ArrowRight') wanted = now - step * sign();
+      else if (ev.key === 'Home') wanted = CHAT_CHANGES_WIDTH_MIN;
+      else if (ev.key === 'End') wanted = Infinity;
+      else return;
+      ev.preventDefault();
+      this._chatChangesApplyWidth(wanted, { save: true });
+    });
   },
 
   _chatChangesSetMainOnly(on) {
@@ -411,7 +511,13 @@ Object.assign(CodemanApp.prototype, {
       if (s.tab === 'git') this._chatChangesRefreshGit();
     });
     const body = this._chatChangesEl('div', 'chat-changes-panel-body');
-    panel.append(head, tabs, body);
+    const resize = this._chatChangesEl('div', 'chat-changes-resize');
+    resize.setAttribute('role', 'separator');
+    resize.setAttribute('aria-orientation', 'vertical');
+    resize.setAttribute('aria-label', this._chatViewT('Resize the Changes panel'));
+    resize.title = this._chatViewT('Drag to resize. Double-click for the default width.');
+    resize.tabIndex = 0;
+    panel.append(resize, head, tabs, body);
     view.root.append(panel);
     panel.addEventListener('keydown', (ev) => {
       if (ev.key === 'Escape') {
@@ -428,7 +534,9 @@ Object.assign(CodemanApp.prototype, {
       changesTabAgent: tabAgent,
       changesTabGit: tabGit,
       changesBody: body,
+      changesResize: resize,
     });
+    this._chatChangesBindResize(resize, panel);
   },
 
   /** The button sits left of the Chat / Terminal switch while that shows, else in its place. */
@@ -462,6 +570,7 @@ Object.assign(CodemanApp.prototype, {
     view.changesBtn.classList.toggle('chat-view-changes-btn--on', !!open);
     view.changesBtn.setAttribute('aria-expanded', String(!!open));
     if (open) {
+      this._chatChangesApplyWidth(this._chatChangesStoredWidth());
       this._chatChangesRenderPanel();
       if (s.tab === 'git') this._chatChangesRefreshGit();
     }

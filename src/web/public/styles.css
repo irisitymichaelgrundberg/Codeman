@@ -25201,8 +25201,9 @@ body.chat-view-showing.touch-device #cjkInput.cjk-input-visible {
 /* The Changes panel, beside the conversation. Its head is as tall as the band the
    conversation keeps free for the Chat / Terminal switch, and the Changes button sits there. */
 .chat-changes-panel {
-  flex: 0 1 440px;
-  min-width: 340px;
+  position: relative;
+  flex: 0 1 var(--chat-changes-width, 440px);
+  min-width: 300px;
   display: flex;
   flex-direction: column;
   border-inline-start: 1px solid var(--border);
@@ -25351,6 +25352,45 @@ body.chat-view-showing.touch-device #cjkInput.cjk-input-visible {
   outline-offset: 1px;
 }
 
+/* The panel's left edge: drag it to give the panel more or less of the width. The hit area is
+   wider than the 1px border it sits on; the line lights up while hovered, focused or dragged. */
+.chat-changes-resize {
+  position: absolute;
+  inset-block: 0;
+  inset-inline-start: -4px;
+  z-index: 2;
+  width: 8px;
+  cursor: col-resize;
+  touch-action: none;
+}
+
+.chat-changes-resize::after {
+  content: '';
+  position: absolute;
+  inset-block: 0;
+  inset-inline-start: 3px;
+  width: 2px;
+  background: transparent;
+  transition: background 0.12s;
+}
+
+.chat-changes-resize:hover::after,
+.chat-changes-resize--active::after,
+.chat-changes-resize:focus-visible::after {
+  background: var(--accent);
+}
+
+.chat-changes-resize:focus-visible {
+  outline: none;
+}
+
+/* While dragging, the pointer keeps its resize cursor and the drag selects no text. */
+body.chat-changes-resizing,
+body.chat-changes-resizing * {
+  cursor: col-resize !important;
+  user-select: none !important;
+}
+
 /* A narrow window: the panel covers the conversation's right side instead of narrowing it. */
 @media (max-width: 1100px) {
   .chat-changes-panel {
@@ -25358,7 +25398,7 @@ body.chat-view-showing.touch-device #cjkInput.cjk-input-visible {
     inset-block: 0;
     inset-inline-end: 0;
     z-index: 3;
-    width: min(440px, 92%);
+    width: min(var(--chat-changes-width, 440px), 92%);
     min-width: 0;
     box-shadow: var(--elevated-shadow);
   }
