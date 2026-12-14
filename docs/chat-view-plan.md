@@ -373,8 +373,9 @@ per-device setting `chatViewChanges` turns it on, and it is off until a device t
 - Under each reply of Claude's whose turn changed files, a line such as "Changed 3 files
   +6 −6". It opens the turn's files, and each file opens its diff in the conversation.
 - A Changes button beside the Chat / Terminal switch, which opens a panel beside the
-  conversation. Its first tab, "Claude's edits", lists every file Claude and its agents
-  changed in the session, newest first, and shows each edit of the selected file. Its second
+  conversation. Its first tab, "Claude's edits", lists the files Claude and its agents
+  changed in the last 5 turns, newest first, and shows each edit of the selected file. The
+  "Show older edits" box reads the rest of the transcript and lists every edit of the session. Its second
   tab, "Uncommitted", shows the working tree against the last commit, from git. Dragging the
   panel's left edge changes its width, which the browser remembers.
 

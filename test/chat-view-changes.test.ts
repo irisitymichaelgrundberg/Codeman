@@ -10,7 +10,8 @@
  * - Paths and diffs are untrusted text and are drawn as text.
  * - The per-device setting is off unless it is `true`, and a Docker session never gets it: no
  *   button, no lines, no request.
- * - The Changes panel lists Claude's edits newest first, filters subagent edits on request, and
+ * - The Changes panel lists the edits of the last 5 turns newest first until "Show older edits" reads
+ *   and lists every edit, filters subagent edits on request, and
  *   its Uncommitted tab reads the Git panel's routes with the repository, path and kind git gave.
  *
  * The real constants.js, chat-view.js and chat-view-changes.js run inside a JSDOM window.
@@ -104,7 +105,15 @@ const GIT = {
   ],
 };
 
-function load(opts: { settings?: Record<string, unknown> } = {}) {
+function load(
+  opts: {
+    settings?: Record<string, unknown>;
+    messages?: unknown[];
+    entries?: Entry[];
+    /** Entries each `POST .../edits/older` adds, one block per call. */
+    olderBlocks?: Entry[][];
+  } = {}
+) {
   const dom = new JSDOM(
     `<!doctype html><body><input type="file" id="attachFileInput" accept="image/*">
      <div class="terminal-wrap"><div id="terminalContainer"></div><textarea id="cjkInput"></textarea></div></body>`,
@@ -118,16 +127,22 @@ function load(opts: { settings?: Record<string, unknown> } = {}) {
   win.eval(read('chat-view-changes.js'));
   const proto = (win.CodemanApp as { prototype: object }).prototype;
   const settings = opts.settings ?? { chatViewChanges: true };
+  let stored = [...(opts.entries ?? ENTRIES)];
+  const older = [...(opts.olderBlocks ?? [])];
+  const list = () => ({
+    state: 'ok',
+    backfillTruncated: older.length > 0,
+    agents: { ag1: { description: 'Update docs', agentType: 'general' } },
+    entries: stored,
+  });
   const apiJson = vi.fn(async (path: string) => {
-    if (path.includes('/last-response')) return { messages: MESSAGES };
+    if (path.includes('/last-response')) return { messages: opts.messages ?? MESSAGES };
     if (path.endsWith('/composer-read')) return { read: true };
-    if (path.includes('/edits?sync=1'))
-      return {
-        state: 'ok',
-        backfillTruncated: false,
-        agents: { ag1: { description: 'Update docs', agentType: 'general' } },
-        entries: ENTRIES,
-      };
+    if (path.includes('/edits?sync=1')) return list();
+    if (path.endsWith('/edits/older')) {
+      stored = [...(older.shift() ?? []), ...stored];
+      return list();
+    }
     if (path.includes('/edits/')) return { diff: DIFF, truncated: false };
     if (path.includes('/git-status')) return GIT;
     if (path.includes('/git-diff')) return { diff: DIFF, truncated: false, binary: false };
@@ -304,17 +319,18 @@ describe('the Changes panel', () => {
     await showChat(app);
     const view = app._chatView;
     expect(view.changesBtn.hidden).toBe(false);
-    expect(view.changesCount.textContent).toBe('4');
+    // src/old.ts was changed before the first turn on screen, so it is an older edit.
+    expect(view.changesCount.textContent).toBe('3');
     view.changesBtn.click();
     expect(view.changesPanel.hidden).toBe(false);
     const paths = () =>
       [...view.changesBody.querySelectorAll('.chat-changes-list .chat-changes-path')].map((p) => p.textContent);
-    expect(paths()).toEqual(['docs/d.md', 'src/a.ts', 'src/<b>x</b>.ts', 'src/old.ts']);
+    expect(paths()).toEqual(['docs/d.md', 'src/a.ts', 'src/<b>x</b>.ts']);
     const meta = view.changesBody.querySelector('.chat-changes-meta')!.textContent;
     expect(meta).toBe('Turn 2 · 1 edit · new file · Agent: Update docs');
     const box = view.changesBody.querySelector('.chat-changes-check input') as HTMLInputElement;
     box.click();
-    expect(paths()).toEqual(['src/a.ts', 'src/<b>x</b>.ts', 'src/old.ts']);
+    expect(paths()).toEqual(['src/a.ts', 'src/<b>x</b>.ts']);
   });
 
   it('opens on the first file of a turn from that turn\'s "Open in the Changes panel"', async () => {
@@ -390,5 +406,80 @@ describe('resizing the Changes panel', () => {
     handle.dispatchEvent(new win.MouseEvent('dblclick', { bubbles: true }));
     expect(panel.style.getPropertyValue('--chat-changes-width')).toBe('');
     expect(win.localStorage.getItem('codeman-chat-changes-width')).toBeNull();
+  });
+});
+
+describe('"Show older edits"', () => {
+  // Seven turns, a minute apart, each with one edit of its own file.
+  const turns = Array.from({ length: 7 }, (_, i) => i + 1);
+  const hms = (turn: number, sec: number) => `10:0${turn}:${String(sec).padStart(2, '0')}`;
+  const MANY = turns.flatMap((t) => [
+    { role: 'user', text: `ask ${t}`, turn: t, timestamp: iso(hms(t, 0)) },
+    { role: 'assistant', text: `did ${t}`, turn: t, timestamp: iso(hms(t, 30)) },
+  ]);
+  const edits = turns.map((t) => entry(`t${t}`, hms(t, 10), `f${t}.ts`));
+  const listed = (view: Record<string, any>) =>
+    [...view.changesBody.querySelectorAll('.chat-changes-list .chat-changes-path')].map((p) => p.textContent);
+  const olderBox = (view: Record<string, any>) =>
+    [...view.changesBody.querySelectorAll('.chat-changes-check')]
+      .find((l) => l.textContent === 'Show older edits')!
+      .querySelector('input') as HTMLInputElement;
+
+  it('starts the window at the 5th latest turn, or at the first turn when there are fewer', () => {
+    const { helpers } = load();
+    const starts = helpers.turnStarts(MANY);
+    expect(helpers.recentSince(starts, 5)).toBe(at('10:03:00'));
+    expect(helpers.recentSince(starts.slice(0, 2), 5)).toBe(at('10:01:00'));
+    expect(helpers.recentSince([], 5)).toBeNull();
+  });
+
+  it('lists only the last 5 turns until checked, then reads every older block and lists everything', async () => {
+    const before = entry('b1', '09:00:00', 'before.ts');
+    const { app, apiJson } = load({
+      messages: MANY,
+      entries: edits.slice(2),
+      olderBlocks: [[edits[1]], [before, edits[0]]],
+    });
+    await showChat(app);
+    const view = app._chatView;
+    view.changesBtn.click();
+    expect(listed(view)).toEqual(['f7.ts', 'f6.ts', 'f5.ts', 'f4.ts', 'f3.ts']);
+    expect(view.changesCount.textContent).toBe('5');
+    expect(view.changesBody.querySelector('.chat-changes-scope')!.textContent).toContain('the last 5 turns');
+    expect(apiJson.mock.calls.some(([p]) => String(p).endsWith('/edits/older'))).toBe(false);
+
+    olderBox(view).click();
+    await settle();
+    // Both older blocks were read, one after the other, and nothing more once none was left.
+    expect(apiJson.mock.calls.filter(([p]) => String(p).endsWith('/edits/older'))).toHaveLength(2);
+    expect(listed(view)).toEqual(['f7.ts', 'f6.ts', 'f5.ts', 'f4.ts', 'f3.ts', 'f2.ts', 'f1.ts', 'before.ts']);
+    expect(view.changesCount.textContent).toBe('8');
+    expect(olderBox(view).checked).toBe(true);
+
+    // Unchecked, the list is back to the latest turns, with the older edits still loaded.
+    olderBox(view).click();
+    expect(listed(view)).toEqual(['f7.ts', 'f6.ts', 'f5.ts', 'f4.ts', 'f3.ts']);
+    expect(view.changesCount.textContent).toBe('5');
+  });
+
+  it("turns itself on when an older turn opens the panel, so that turn's files are listed", async () => {
+    const { app } = load({ messages: MANY, entries: edits });
+    await showChat(app);
+    const view = app._chatView;
+    const block = view.thread.querySelector('.rv-msg-assistant[data-turn="1"] > .chat-changes') as HTMLElement;
+    (block.querySelector('.chat-changes-link') as HTMLButtonElement).click();
+    expect(olderBox(view).checked).toBe(true);
+    expect(view.changesBody.querySelector('.chat-changes-sel-path')!.textContent).toBe('f1.ts');
+  });
+
+  it('says so when the latest turns changed nothing', async () => {
+    const { app } = load({ messages: MANY, entries: edits.slice(0, 1) });
+    await showChat(app);
+    const view = app._chatView;
+    view.changesBtn.click();
+    expect(listed(view)).toEqual([]);
+    expect(view.changesBody.querySelector('.chat-changes-note')!.textContent).toBe(
+      'No file changes in the last 5 turns.'
+    );
   });
 });

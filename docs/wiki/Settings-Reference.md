@@ -140,8 +140,8 @@ session keeps the view it had, and `Alt+Shift+C` still switches views.
 **Show changed files in Chat view** (per device, off by default, never on phones) shows which
 files Claude changed. Under each reply, a line such as "Changed 3 files +6 −6" lists that turn's
 files, and each file opens its diff. A **Changes** button at the top right opens a panel with two
-tabs. **Claude's edits** lists every file Claude and its agents changed in the session, newest
-first. **Uncommitted** shows what git reports as changed since the last commit, including changes
+tabs. **Claude's edits** lists the files Claude and its agents changed in the last 5 turns, newest
+first; check **Show older edits** to list every edit of the session. **Uncommitted** shows what git reports as changed since the last commit, including changes
 made by shell commands and by you. Drag the panel's left edge to make it wider or narrower; this
 browser remembers the width, and a double-click on the edge goes back to the default. Docker cases
 show no changed files.

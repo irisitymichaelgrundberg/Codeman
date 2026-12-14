@@ -273,7 +273,10 @@
       'Claude 及其智能体在本会话中通过 Edit 或 Write 更改的每个文件，最新的在前。',
     'Could not read the edits': '无法读取编辑',
     'No file changes yet.': '暂无文件更改。',
-    'Load older edits': '加载更早的编辑',
+    'Show older edits': '显示更早的编辑',
+    'The files Claude and its agents changed with Edit or Write in the last {n} turns, newest first.':
+      'Claude 及其智能体在最近 {n} 轮中通过 Edit 或 Write 更改的文件，最新的在前。',
+    'No file changes in the last {n} turns.': '最近 {n} 轮中没有文件更改。',
     Untracked: '未跟踪',
     Staged: '已暂存',
     Conflicted: '有冲突',

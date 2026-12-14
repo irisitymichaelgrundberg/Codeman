@@ -41,6 +41,10 @@ const CHAT_CHANGES_FOLD_ROWS = 40;
 const CHAT_CHANGES_FOLD_SHOW = 30;
 /** Per-device "Main agent only" filter of the panel (a viewer convenience, so plain localStorage). */
 const CHAT_CHANGES_MAIN_ONLY_KEY = 'codeman-chat-changes-main-only';
+/** Until "Show older edits" is checked, the panel lists the edits of this many latest turns. */
+const CHAT_CHANGES_RECENT_TURNS = 5;
+/** Older blocks read one after another while "Show older edits" is on; a bound, never reached in practice. */
+const CHAT_CHANGES_OLDER_MAX_READS = 50;
 /** Per-device width of the panel, set by dragging its left edge (plain localStorage, like the filter). */
 const CHAT_CHANGES_WIDTH_KEY = 'codeman-chat-changes-width';
 /** The panel's width before anyone drags it, its narrowest, and what it always leaves the conversation. */
@@ -134,6 +138,16 @@ const CodemanChatChanges = {
    * the old (`o`) and new (`n`) line numbers from the hunk headers. Git's file header lines before
    * the first hunk are dropped, except a "Binary files … differ" line.
    */
+  /**
+   * The time from which the panel lists edits while older ones are hidden: the start of the
+   * `count`-th latest turn, or of the first turn when there are fewer. Null with no turn on screen
+   * (a fresh conversation), which hides every edit.
+   */
+  recentSince(starts, count) {
+    if (!starts?.length) return null;
+    return starts[Math.max(0, starts.length - count)].ts;
+  },
+
   /**
    * The panel width to use for a wanted width in a chat view `total` pixels wide: at least
    * CHAT_CHANGES_WIDTH_MIN, and at most what leaves the conversation CHAT_CHANGES_CONVERSATION_MIN.
@@ -327,6 +341,7 @@ Object.assign(CodemanApp.prototype, {
         panelOpen: s?.panelOpen || false,
         tab: s?.tab || 'agent',
         selAgent: null,
+        showOlder: false,
         selGit: null,
         git: null,
         gitDiffs: new Map(),
@@ -386,22 +401,37 @@ Object.assign(CodemanApp.prototype, {
     if (s.panelOpen && s.tab === 'git') this._chatChangesRefreshGit();
   },
 
-  _chatChangesLoadOlder() {
+  /**
+   * "Show older edits" was checked: read the transcript's older blocks one after another until the
+   * server has none left, the box is unchecked or the chat view shows another session.
+   */
+  async _chatChangesLoadOlder() {
     const s = this._chatChanges;
     const sid = s?.sessionId;
     if (!sid || s.loadingOlder) return;
     s.loadingOlder = true;
     this._chatChangesRenderPanel();
-    this._apiJson(`/api/sessions/${encodeURIComponent(sid)}/edits/older`, { method: 'POST', body: {} })
-      .catch(() => null)
-      .then((data) => {
-        if (this._chatChanges !== s) return;
-        s.loadingOlder = false;
-        if (data && typeof data === 'object' && Array.isArray(data.entries)) s.data = data;
-        this._chatChangesRenderButton();
-        this._chatChangesDecorate();
-        this._chatChangesRenderPanel();
-      });
+    for (let i = 0; i < CHAT_CHANGES_OLDER_MAX_READS; i++) {
+      if (this._chatChanges !== s || !s.showOlder || !s.data?.backfillTruncated) break;
+      let data = null;
+      try {
+        data = await this._apiJson(`/api/sessions/${encodeURIComponent(sid)}/edits/older`, {
+          method: 'POST',
+          body: {},
+        });
+      } catch {
+        data = null;
+      }
+      if (this._chatChanges !== s) return;
+      if (!data || typeof data !== 'object' || !Array.isArray(data.entries)) break;
+      s.data = data;
+      this._chatChangesRenderButton();
+      this._chatChangesDecorate();
+      this._chatChangesRenderPanel();
+    }
+    if (this._chatChanges !== s) return;
+    s.loadingOlder = false;
+    this._chatChangesRenderPanel();
   },
 
   /** A read soon, collapsing a burst of events into one. */
@@ -429,6 +459,20 @@ Object.assign(CodemanApp.prototype, {
   /** Code entries of the loaded list. */
   _chatChangesEntries() {
     return (this._chatChanges?.data?.entries || []).filter((e) => e.kind === 'code');
+  },
+
+  /**
+   * The code entries the panel and the button count: those of the latest turns, or all of them
+   * while "Show older edits" is checked.
+   */
+  _chatChangesShownEntries() {
+    const all = this._chatChangesEntries();
+    if (this._chatChanges?.showOlder) return all;
+    const since = CodemanChatChanges.recentSince(
+      CodemanChatChanges.turnStarts(this._chatView?.lastMessages),
+      CHAT_CHANGES_RECENT_TURNS
+    );
+    return since === null ? [] : all.filter((e) => e.ts >= since);
   },
 
   _chatChangesAgentLabel(agentId) {
@@ -551,7 +595,7 @@ Object.assign(CodemanApp.prototype, {
     const view = this._chatView;
     const s = this._chatChanges;
     if (!view?.changesBtn || !s) return;
-    const n = new Set(this._chatChangesEntries().map((e) => e.path)).size;
+    const n = new Set(this._chatChangesShownEntries().map((e) => e.path)).size;
     view.changesCount.hidden = !s.loaded;
     view.changesCount.textContent = String(n);
     view.changesBtn.title =
@@ -615,6 +659,13 @@ Object.assign(CodemanApp.prototype, {
     for (const block of view.thread.querySelectorAll('.chat-changes')) {
       if (!keep.has(block)) block.remove();
     }
+    // A new turn moves the window of latest turns, and the first render of the messages sets it.
+    const since = helpers.recentSince(helpers.turnStarts(view.lastMessages), CHAT_CHANGES_RECENT_TURNS);
+    if (since !== s.recentSince) {
+      s.recentSince = since;
+      this._chatChangesRenderButton();
+      if (!s.showOlder) this._chatChangesRenderPanel();
+    }
   },
 
   _chatChangesCounts(added, removed) {
@@ -661,6 +712,9 @@ Object.assign(CodemanApp.prototype, {
     panelLink.addEventListener('click', () => {
       s.tab = 'agent';
       s.selAgent = files[0]?.path || null;
+      // A turn older than the latest ones is listed only with the older edits.
+      const shown = new Set(this._chatChangesShownEntries().map((e) => e.id));
+      if (!entries.every((e) => shown.has(e.id))) s.showOlder = true;
       this._chatChangesSetPanel(true);
     });
     list.append(panelLink);
@@ -839,11 +893,19 @@ Object.assign(CodemanApp.prototype, {
 
   _chatChangesAgentNodes() {
     const s = this._chatChanges;
+    const recentN = { n: String(CHAT_CHANGES_RECENT_TURNS) };
     const nodes = [
       this._chatChangesEl(
         'p',
         'chat-changes-scope',
-        this._chatViewT('Every file Claude and its agents changed with Edit or Write in this session, newest first.')
+        s.showOlder
+          ? this._chatViewT(
+              'Every file Claude and its agents changed with Edit or Write in this session, newest first.'
+            )
+          : this._chatViewT(
+              'The files Claude and its agents changed with Edit or Write in the last {n} turns, newest first.',
+              recentN
+            )
       ),
     ];
     if (!s.loaded) {
@@ -864,7 +926,20 @@ Object.assign(CodemanApp.prototype, {
       this._chatChangesRenderPanel();
     });
     label.append(box, document.createTextNode(this._chatViewT('Main agent only')));
-    nodes.push(label);
+    const olderLabel = this._chatChangesEl('label', 'chat-changes-check');
+    const olderBox = document.createElement('input');
+    olderBox.type = 'checkbox';
+    olderBox.checked = !!s.showOlder;
+    olderBox.addEventListener('change', () => {
+      s.showOlder = olderBox.checked;
+      this._chatChangesRenderButton();
+      this._chatChangesRenderPanel();
+      if (s.showOlder) this._chatChangesLoadOlder();
+    });
+    olderLabel.append(olderBox, document.createTextNode(this._chatViewT('Show older edits')));
+    const checks = this._chatChangesEl('div', 'chat-changes-checks');
+    checks.append(label, olderLabel);
+    nodes.push(checks);
 
     // Each entry's turn, for the cards' labels.
     const turnOf = new Map();
@@ -873,12 +948,15 @@ Object.assign(CodemanApp.prototype, {
       CodemanChatChanges.turnStarts(this._chatView.lastMessages)
     );
     for (const [turn, list] of byTurn) for (const e of list) turnOf.set(e.id, turn);
-    const entries = this._chatChangesEntries()
+    const entries = this._chatChangesShownEntries()
       .filter((e) => !mainOnly || !e.agentId)
       .map((e) => ({ ...e, turn: turnOf.get(e.id) }));
     const files = CodemanChatChanges.files(entries, true);
-    if (files.length === 0) {
-      nodes.push(this._chatChangesEl('div', 'chat-changes-note', this._chatViewT('No file changes yet.')));
+    if (files.length === 0 && !s.loadingOlder) {
+      const empty = s.showOlder
+        ? this._chatViewT('No file changes yet.')
+        : this._chatViewT('No file changes in the last {n} turns.', recentN);
+      nodes.push(this._chatChangesEl('div', 'chat-changes-note', empty));
     }
     const sel = files.some((f) => f.path === s.selAgent) ? s.selAgent : files[0]?.path;
     const list = this._chatChangesEl('div', 'chat-changes-list');
@@ -901,14 +979,8 @@ Object.assign(CodemanApp.prototype, {
       );
     }
     nodes.push(list);
-    if (s.data?.backfillTruncated) {
-      const older = this._chatChangesButton(
-        'chat-changes-link',
-        s.loadingOlder ? this._chatViewT('Loading…') : this._chatViewT('Load older edits')
-      );
-      older.disabled = !!s.loadingOlder;
-      older.addEventListener('click', () => this._chatChangesLoadOlder());
-      nodes.push(older);
+    if (s.showOlder && s.loadingOlder) {
+      nodes.push(this._chatChangesEl('div', 'chat-changes-note', this._chatViewT('Loading older edits…')));
     }
     const chosen = files.find((f) => f.path === sel);
     if (chosen) {
