@@ -2306,10 +2306,10 @@
                   </div>
                   <div class="set-row" data-search="chat view changed files diff diffs changes edits uncommitted git claude sessions">
                     <div class="set-row-text">
-                      <span class="set-row-label">Show changed files in Chat view</span>
-                      <span class="set-row-desc">Under each reply, list the files Claude changed in that turn, each with its diff. A Changes button opens a panel with every edit of the session and the uncommitted changes from git. Not on phones or in Docker cases.</span>
+                      <span class="set-row-label" id="appSettingsChatViewChangesLabel">Show changed files in Chat view</span>
+                      <span class="set-row-desc">Under Claude's last reply of each turn that changed files, list those files, each with its diff. A Changes button opens a panel with the edits of the latest turns, all of them on request, and the uncommitted changes from git. Not on phones or in Docker cases.</span>
                     </div>
-                    <label class="switch switch-sm"><input type="checkbox" id="appSettingsChatViewChanges"><span class="slider"></span></label>
+                    <label class="switch switch-sm"><input type="checkbox" id="appSettingsChatViewChanges" aria-labelledby="appSettingsChatViewChangesLabel"><span class="slider"></span></label>
                   </div>
                 </div>
               </div>

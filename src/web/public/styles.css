@@ -25244,6 +25244,21 @@ body.chat-view-showing.touch-device #cjkInput.cjk-input-visible {
   cursor: pointer;
 }
 
+.chat-changes-tab-count {
+  margin-left: 6px;
+  padding: 0 6px;
+  border-radius: 8px;
+  background: var(--bg-hover);
+  color: var(--text);
+  font-size: 11px;
+  line-height: 16px;
+  display: inline-block;
+}
+
+.chat-changes-tab-count[hidden] {
+  display: none;
+}
+
 .chat-changes-tab:hover {
   color: var(--text);
 }
@@ -25294,13 +25309,18 @@ body.chat-view-showing.touch-device #cjkInput.cjk-input-visible {
   display: none;
 }
 
+/* The stored share can never squeeze either pane: 72 px is CHAT_CHANGES_LIST_MIN and 120 px is
+   CHAT_CHANGES_DIFF_MIN (chat-view-changes.js); the 129 px is the diff minimum plus the 9 px line. */
 .chat-changes-panel-body--split > .chat-changes-pane--list {
   flex: 0 0 var(--chat-changes-list-share, 40%);
+  min-height: 72px;
+  max-height: calc(100% - 129px);
 }
 
 .chat-changes-panel-body--split > .chat-changes-pane--diff {
   display: block;
   flex: 1 1 0;
+  min-height: 120px;
   padding-top: 0;
   padding-bottom: 16px;
 }

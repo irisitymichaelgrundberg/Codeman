@@ -1,7 +1,8 @@
 /**
- * @fileoverview Changed files in the chat view: under each of Claude's replies, the files that
- * turn changed, each opening its diff in the thread, and a Changes panel beside the conversation
- * with every edit of the session and, on a second tab, the working tree's uncommitted changes.
+ * @fileoverview Changed files in the chat view: under Claude's last reply of each turn that
+ * changed files, the files that turn changed, each opening its diff in the thread, and a Changes
+ * panel beside the conversation with the edits of the latest turns, all of them on request, and,
+ * on a second tab, the working tree's uncommitted changes.
  *
  * OPTIONAL and per-device: `chatViewChanges` (App Settings, next to the chat view's rows),
  * default OFF; only an explicit `true` turns it on. While it is off nothing is drawn or requested.
@@ -11,20 +12,26 @@
  *   from `GET /api/sessions/:id/edits/:entryId`). The server reads the transcript only on these
  *   requests, and this module asks only while the chat view shows a session: when it starts
  *   showing one, after a tool that can change files ends (debounced), and when a turn ends.
- * - Uncommitted: the Git panel's routes (`GET /api/sessions/:id/git-status`, `GET .../git-diff`),
- *   read only while that tab is open.
+ *   `POST /api/sessions/:id/edits/older` also reads the transcript, one block after another, and
+ *   this module sends it only while the Changes panel's "Show older edits" box is checked.
+ * - Uncommitted: the Git panel's routes. `GET /api/sessions/:id/git-status` is read while the panel
+ *   is open on either tab, so the Uncommitted tab can show how many files are not committed;
+ *   `GET .../git-diff` only while that tab is open. A read the reader asked for (opening the panel,
+ *   switching to the Uncommitted tab) and the read after a turn ends send `fresh=1`, which skips the server's caches.
+ *   The read after a tool ends does not, so the server's caches answer it: mid-turn, a newly changed
+ *   file can show up to 4 s late, until the next tool end or the turn end.
  * Both answer nothing for a Docker session (neither runs there), so the feature stays off for one.
  *
  * Which turn an edit belongs to: the latest turn whose first message is at or before the edit's
  * time (`CodemanChatChanges.byTurn`). An edit before the first turn on screen, such as one from
- * before a `/clear`, shows only in the panel.
+ * before a `/clear`, shows only in the panel, and only once "Show older edits" is checked.
  *
  * Paths, agent descriptions and diffs are untrusted text: they are only ever written with
  * `textContent`, never `innerHTML`. Both surfaces carry `data-i18n-skip`, so the strings this
  * module draws go through `_chatViewT()`.
  *
  * @mixin Extends CodemanApp.prototype via Object.assign
- * @dependency chat-view.js (this._chatView, _chatViewT, _chatViewShowing, _chatViewSwitchShown)
+ * @dependency chat-view.js (this._chatView, _chatViewT, _chatViewShowing)
  * @dependency edit-history-ui.js at runtime (_editHistoryTime)
  * @dependency git-status-ui.js at runtime (gitStatusLimits)
  * @dependency panels-ui.js at runtime (openFilePreview)
@@ -43,7 +50,7 @@ const CHAT_CHANGES_FOLD_SHOW = 30;
 const CHAT_CHANGES_MAIN_ONLY_KEY = 'codeman-chat-changes-main-only';
 /** Until "Show older edits" is checked, the panel lists the edits of this many latest turns. */
 const CHAT_CHANGES_RECENT_TURNS = 5;
-/** Older blocks read one after another while "Show older edits" is on; a bound, never reached in practice. */
+/** Older blocks read one after another while "Show older edits" is on; bounds a transcript that keeps answering with more blocks. */
 const CHAT_CHANGES_OLDER_MAX_READS = 50;
 /** Per-device width of the panel, set by dragging its left edge (plain localStorage, like the filter). */
 const CHAT_CHANGES_WIDTH_KEY = 'codeman-chat-changes-width';
@@ -51,8 +58,8 @@ const CHAT_CHANGES_WIDTH_KEY = 'codeman-chat-changes-width';
 const CHAT_CHANGES_WIDTH_DEFAULT = 440;
 const CHAT_CHANGES_WIDTH_MIN = 300;
 const CHAT_CHANGES_CONVERSATION_MIN = 360;
-/** One arrow key press on a resize handle; with Shift, four times as much. */
-const CHAT_CHANGES_WIDTH_STEP = 16;
+/** One arrow key press on either resize handle (width and list/diff split); with Shift, four times as much. */
+const CHAT_CHANGES_RESIZE_STEP = 16;
 /**
  * The panel's file list and the diff under it share its height. The list's share is kept per
  * device as a fraction, so it holds when the window's height changes; each side keeps a minimum.
@@ -144,11 +151,6 @@ const CodemanChatChanges = {
   },
 
   /**
-   * Unified diff text → rows `{ kind, o, n, text }`, `kind` one of hunk, add, del, ctx, meta, with
-   * the old (`o`) and new (`n`) line numbers from the hunk headers. Git's file header lines before
-   * the first hunk are dropped, except a "Binary files … differ" line.
-   */
-  /**
    * The time from which the panel lists edits while older ones are hidden: the start of the
    * `count`-th latest turn, or of the first turn when there are fewer. Null with no turn on screen
    * (a fresh conversation), which hides every edit.
@@ -181,6 +183,13 @@ const CodemanChatChanges = {
     return Math.max(CHAT_CHANGES_LIST_MIN, Math.min(h, max));
   },
 
+  /**
+   * Unified diff text → rows `{ kind, o, n, text }`, `kind` one of hunk, add, del, ctx, meta, with
+   * the old (`o`) and new (`n`) line numbers from the hunk headers. Git's file header lines before
+   * the first hunk are dropped, except a "Binary files … differ" line. Git's combined diff of a
+   * conflicted file (`@@@` headers, one prefix column per parent) reads as ordinary rows with only
+   * the new line number.
+   */
   diffRows(text) {
     const rows = [];
     const lines = String(text || '').split('\n');
@@ -188,11 +197,17 @@ const CodemanChatChanges = {
     let o = 0;
     let n = 0;
     let inHunk = false;
+    // Prefix columns of a hunk's lines: one for an ordinary hunk, one per parent for a combined one.
+    let cols = 1;
+    let prefixRe = null;
     for (const line of lines) {
       const m = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(line);
-      if (m) {
-        o = Number(m[1]);
-        n = Number(m[2]);
+      const combined = m ? null : /^(@{3,}) (?:-\d+(?:,\d+)? )+\+(\d+)(?:,\d+)? \1/.exec(line);
+      if (m || combined) {
+        o = m ? Number(m[1]) : 0;
+        n = Number((m || combined)[2]);
+        cols = combined ? combined[1].length - 1 : 1;
+        prefixRe = new RegExp(`^[ +-]{${cols}}`);
         inHunk = true;
         rows.push({ kind: 'hunk', o: '', n: '', text: line });
         continue;
@@ -202,9 +217,21 @@ const CodemanChatChanges = {
         continue;
       }
       const c = line[0];
-      if (c === '+') rows.push({ kind: 'add', o: '', n: String(n++), text: line.slice(1) });
+      if (c === '\\') {
+        rows.push({ kind: 'meta', o: '', n: '', text: line });
+      } else if (cols > 1) {
+        // Git's combined diff: a '-' in any column removes the line, a '+' in any adds it.
+        const prefix = line.slice(0, cols);
+        if (line !== '' && !prefixRe.test(prefix)) {
+          inHunk = false;
+          continue;
+        }
+        const text = line.slice(cols);
+        if (prefix.includes('-')) rows.push({ kind: 'del', o: '', n: '', text });
+        else if (prefix.includes('+')) rows.push({ kind: 'add', o: '', n: String(n++), text });
+        else rows.push({ kind: 'ctx', o: '', n: String(n++), text });
+      } else if (c === '+') rows.push({ kind: 'add', o: '', n: String(n++), text: line.slice(1) });
       else if (c === '-') rows.push({ kind: 'del', o: String(o++), n: '', text: line.slice(1) });
-      else if (c === '\\') rows.push({ kind: 'meta', o: '', n: '', text: line });
       else if (c === ' ' || line === '')
         rows.push({ kind: 'ctx', o: String(o++), n: String(n++), text: line.slice(1) });
       else {
@@ -290,7 +317,7 @@ Object.assign(CodemanApp.prototype, {
    * Makes `handle` a separator that a pointer drag and the keyboard move. `axis` is 'x' or 'y';
    * `grow` is the pointer movement, in pixels, that grows what the handle sizes by one pixel
    * (-1 when moving left or up grows it). `size()` reads the current size, `apply(px, save)` sets
-   * one, and a double-click calls `reset()`. Arrow keys step by CHAT_CHANGES_WIDTH_STEP along the
+   * one, and a double-click calls `reset()`. Arrow keys step by CHAT_CHANGES_RESIZE_STEP along the
    * axis, Home and End go to the smallest and largest size.
    */
   _chatChangesBindDrag(handle, { axis, grow, size, apply, reset }) {
@@ -319,7 +346,7 @@ Object.assign(CodemanApp.prototype, {
     handle.addEventListener('pointercancel', end);
     handle.addEventListener('dblclick', () => reset());
     handle.addEventListener('keydown', (ev) => {
-      const step = CHAT_CHANGES_WIDTH_STEP * (ev.shiftKey ? 4 : 1);
+      const step = CHAT_CHANGES_RESIZE_STEP * (ev.shiftKey ? 4 : 1);
       const back = axis === 'x' ? 'ArrowLeft' : 'ArrowUp';
       const fwd = axis === 'x' ? 'ArrowRight' : 'ArrowDown';
       let wanted;
@@ -441,6 +468,7 @@ Object.assign(CodemanApp.prototype, {
         epoch: (s?.epoch || 0) + 1,
         loaded: false,
         loading: false,
+        reloadAgain: false,
         data: null,
         diffs: new Map(),
         openTurns: new Set(),
@@ -453,6 +481,14 @@ Object.assign(CodemanApp.prototype, {
         selGit: null,
         git: null,
         gitDiffs: new Map(),
+        gitDiffsPrev: new Map(),
+        gitDiffFailed: new Set(),
+        gitAgain: false,
+        gitAgainFresh: false,
+        gitFreshNext: false,
+        panelDiffSig: '',
+        panelSelKey: '',
+        shown: false,
         timer: null,
       };
     }
@@ -466,6 +502,7 @@ Object.assign(CodemanApp.prototype, {
     this._chatChangesEnsureDom();
     const on = !!sessionId && this._chatChangesApplies(sessionId);
     if (!on) {
+      if (this._chatChanges) this._chatChanges.shown = false;
       view.changesBtn.hidden = true;
       view.changesPanel.hidden = true;
       view.root.classList.remove('chat-view--changes-open');
@@ -473,11 +510,22 @@ Object.assign(CodemanApp.prototype, {
       return;
     }
     const s = this._chatChangesState(sessionId);
+    // True when the chat view starts showing this session's changes again (after the terminal, the
+    // tile grid or another session), as opposed to one more `session:updated` while it shows.
+    const reshow = !s.shown;
+    s.shown = true;
     view.changesBtn.hidden = false;
     this._chatChangesPlaceButton();
     this._chatChangesRenderButton();
-    this._chatChangesSetPanel(s.panelOpen);
+    // A plain update must not rebuild the open panel or read git again.
+    if (reshow || view.changesPanel.hidden === s.panelOpen) this._chatChangesSetPanel(s.panelOpen);
     if (!s.loaded && !s.loading) this._chatChangesRefresh();
+    else if (reshow) {
+      // The blocks left with the view; draw them from the list we have, then read what changed meanwhile.
+      if (s.loaded) this._chatChangesDecorate();
+      this._chatChangesRefresh();
+      if (s.showOlder && s.data?.backfillTruncated) this._chatChangesLoadOlder();
+    }
   },
 
   /** Called from `_chatViewForget`: a deleted session's cached edits go. */
@@ -490,6 +538,11 @@ Object.assign(CodemanApp.prototype, {
     const sid = this._chatView?.sessionId;
     if (!sid || !this._chatChangesApplies(sid) || !this._chatViewShowing()) return;
     const s = this._chatChangesState(sid);
+    // A read that is running may have started before the change this call is about, so one more follows it.
+    if (s.loading) {
+      s.reloadAgain = true;
+      return;
+    }
     const epoch = s.epoch;
     s.loading = true;
     let data = null;
@@ -506,7 +559,14 @@ Object.assign(CodemanApp.prototype, {
     this._chatChangesRenderButton();
     this._chatChangesDecorate();
     this._chatChangesRenderPanel();
-    if (s.panelOpen && s.tab === 'git') this._chatChangesRefreshGit();
+    // Only the read that follows a turn end skips the server's caches; one per tool end would re-walk the workspace each time.
+    const fresh = s.gitFreshNext;
+    s.gitFreshNext = false;
+    if (s.panelOpen) this._chatChangesRefreshGit({ fresh });
+    if (s.reloadAgain) {
+      s.reloadAgain = false;
+      this._chatChangesRefresh();
+    }
   },
 
   /**
@@ -521,6 +581,8 @@ Object.assign(CodemanApp.prototype, {
     this._chatChangesRenderPanel();
     for (let i = 0; i < CHAT_CHANGES_OLDER_MAX_READS; i++) {
       if (this._chatChanges !== s || !s.showOlder || !s.data?.backfillTruncated) break;
+      // Stop reading when the feature went off or Chat no longer shows this session.
+      if (!this._chatChangesApplies(sid) || !this._chatViewShowing() || this._chatView?.sessionId !== sid) break;
       let data = null;
       try {
         data = await this._apiJson(`/api/sessions/${encodeURIComponent(sid)}/edits/older`, {
@@ -536,6 +598,8 @@ Object.assign(CodemanApp.prototype, {
       this._chatChangesRenderButton();
       this._chatChangesDecorate();
       this._chatChangesRenderPanel();
+      // A failed read leaves the cursors where they were, so asking again would repeat it.
+      if (data.state !== 'ok') break;
     }
     if (this._chatChanges !== s) return;
     s.loadingOlder = false;
@@ -561,6 +625,8 @@ Object.assign(CodemanApp.prototype, {
 
   /** From `onChatViewTurnEvent`: a turn ended (a background subagent may have written after its tool end). */
   _chatChangesOnIdle(sessionId) {
+    const s = this._chatChanges;
+    if (s && s.sessionId === sessionId) s.gitFreshNext = true;
     this._chatChangesSchedule(sessionId);
   },
 
@@ -648,6 +714,9 @@ Object.assign(CodemanApp.prototype, {
     const tabGit = this._chatChangesButton('chat-changes-tab', this._chatViewT('Uncommitted'));
     tabGit.setAttribute('role', 'tab');
     tabGit.dataset.tab = 'git';
+    const tabGitCount = this._chatChangesEl('span', 'chat-changes-tab-count');
+    tabGitCount.hidden = true;
+    tabGit.append(tabGitCount);
     const close = this._chatChangesButton('chat-changes-close');
     close.setAttribute('aria-label', this._chatViewT('Close the Changes panel'));
     close.innerHTML =
@@ -694,6 +763,7 @@ Object.assign(CodemanApp.prototype, {
       changesPanel: panel,
       changesTabAgent: tabAgent,
       changesTabGit: tabGit,
+      changesTabGitCount: tabGitCount,
       changesBody: body,
       changesList: listPane,
       changesSplit: split,
@@ -749,7 +819,8 @@ Object.assign(CodemanApp.prototype, {
       this._chatChangesApplyWidth(this._chatChangesStoredWidth());
       this._chatChangesApplySplitShare(this._chatChangesStoredSplit());
       this._chatChangesRenderPanel();
-      if (s.tab === 'git') this._chatChangesRefreshGit();
+      // Read whichever tab is open, so the Uncommitted tab can say how many files are not committed.
+      this._chatChangesRefreshGit();
     }
   },
 
@@ -764,6 +835,8 @@ Object.assign(CodemanApp.prototype, {
     const view = this._chatView;
     const s = this._chatChanges;
     if (!view || !s || s.sessionId !== view.sessionId || !this._chatChangesApplies(s.sessionId)) return;
+    // A read that ends after Chat stopped showing the session draws nothing into the hidden thread.
+    if (!this._chatViewShowing()) return;
     const helpers = CodemanChatChanges;
     const byTurn = helpers.byTurn(this._chatChangesEntries(), helpers.turnStarts(view.lastMessages));
     const hosts = new Map();
@@ -811,7 +884,11 @@ Object.assign(CodemanApp.prototype, {
     return n === 1 ? this._chatViewT('Changed 1 file') : this._chatViewT('Changed {n} files', { n: String(n) });
   },
 
-  /** The block of one turn: its summary line, and while open its files. */
+  /**
+   * The block of one turn: its summary line, and while open its files. A block that already exists
+   * is updated in place: a file whose edits are unchanged keeps its row and diff nodes, so a
+   * text selection and keyboard focus inside an open diff survive a new edit to another file.
+   */
   _chatChangesRenderTurn(block, turn, entries) {
     const s = this._chatChanges;
     const files = CodemanChatChanges.files(entries);
@@ -821,37 +898,71 @@ Object.assign(CodemanApp.prototype, {
       added += f.added;
       removed += f.removed;
     }
-    const open = s.openTurns.has(turn);
-    const toggle = this._chatChangesButton('chat-changes-toggle');
-    toggle.setAttribute('aria-expanded', String(open));
-    toggle.append(
-      this._chatChangesEl('span', 'chat-changes-chev', open ? '▾' : '▸'),
-      this._chatChangesEl('span', 'chat-changes-summary', this._chatChangesFilesLabel(files.length)),
-      ...this._chatChangesCounts(added, removed)
-    );
-    const list = this._chatChangesEl('div', 'chat-changes-files');
-    list.hidden = !open;
-    toggle.addEventListener('click', () => {
-      const now = !s.openTurns.has(turn);
-      if (now) this._chatChangesHoldPlace(block);
-      if (now) s.openTurns.add(turn);
-      else s.openTurns.delete(turn);
-      toggle.setAttribute('aria-expanded', String(now));
-      toggle.firstChild.textContent = now ? '▾' : '▸';
-      list.hidden = !now;
+    // The handlers read these, so they always see the latest edits of the turn.
+    block._entries = entries;
+    block._files = files;
+    if (!block._toggle) {
+      const open = s.openTurns.has(turn);
+      const toggle = this._chatChangesButton('chat-changes-toggle');
+      toggle.setAttribute('aria-expanded', String(open));
+      toggle.append(
+        this._chatChangesEl('span', 'chat-changes-chev', open ? '▾' : '▸'),
+        this._chatChangesEl('span', 'chat-changes-summary', ''),
+        ...this._chatChangesCounts(0, 0)
+      );
+      const list = this._chatChangesEl('div', 'chat-changes-files');
+      list.hidden = !open;
+      toggle.addEventListener('click', () => {
+        const now = !s.openTurns.has(turn);
+        if (now) this._chatChangesHoldPlace(block);
+        if (now) s.openTurns.add(turn);
+        else s.openTurns.delete(turn);
+        toggle.setAttribute('aria-expanded', String(now));
+        toggle.firstChild.textContent = now ? '▾' : '▸';
+        list.hidden = !now;
+      });
+      const panelLink = this._chatChangesButton('chat-changes-link', this._chatViewT('Open in the Changes panel'));
+      panelLink.addEventListener('click', () => {
+        s.tab = 'agent';
+        s.selAgent = block._files[0]?.path || null;
+        // A turn older than the latest ones is listed only with the older edits.
+        const shown = new Set(this._chatChangesShownEntries().map((e) => e.id));
+        const turnOn = !s.showOlder && !block._entries.every((e) => shown.has(e.id));
+        if (turnOn) s.showOlder = true;
+        this._chatChangesSetPanel(true, { remember: true });
+        if (turnOn) {
+          this._chatChangesRenderButton();
+          this._chatChangesLoadOlder();
+        }
+      });
+      list.append(panelLink);
+      block._toggle = toggle;
+      block._list = list;
+      block._panelLink = panelLink;
+      block.replaceChildren(toggle, list);
+    }
+    const toggle = block._toggle;
+    const list = block._list;
+    toggle.querySelector('.chat-changes-summary').textContent = this._chatChangesFilesLabel(files.length);
+    toggle.querySelector('.chat-changes-add').textContent = `+${added}`;
+    toggle.querySelector('.chat-changes-del').textContent = `−${removed}`;
+    const have = new Map();
+    for (const wrap of list.querySelectorAll(':scope > .chat-changes-file')) have.set(wrap._path, wrap);
+    const wanted = files.map((f) => {
+      const sig = f.entries.map((e) => e.id).join(',');
+      const old = have.get(f.path);
+      if (old && old._sig === sig) return old;
+      const wrap = this._chatChangesTurnFile(turn, f);
+      wrap._path = f.path;
+      wrap._sig = sig;
+      return wrap;
     });
-    for (const f of files) list.append(this._chatChangesTurnFile(turn, f));
-    const panelLink = this._chatChangesButton('chat-changes-link', this._chatViewT('Open in the Changes panel'));
-    panelLink.addEventListener('click', () => {
-      s.tab = 'agent';
-      s.selAgent = files[0]?.path || null;
-      // A turn older than the latest ones is listed only with the older edits.
-      const shown = new Set(this._chatChangesShownEntries().map((e) => e.id));
-      if (!entries.every((e) => shown.has(e.id))) s.showOlder = true;
-      this._chatChangesSetPanel(true, { remember: true });
+    const keep = new Set(wanted);
+    for (const wrap of have.values()) if (!keep.has(wrap)) wrap.remove();
+    // Moving a node drops its focus, so only a node that is out of place moves.
+    wanted.forEach((wrap, i) => {
+      if (list.children[i] !== wrap) list.insertBefore(wrap, list.children[i]);
     });
-    list.append(panelLink);
-    block.replaceChildren(toggle, list);
   },
 
   /** One file row in a turn's list, with its diff under it while open. */
@@ -865,7 +976,11 @@ Object.assign(CodemanApp.prototype, {
       row.setAttribute('aria-expanded', String(open));
       row.querySelector('.chat-changes-chev').textContent = open ? '▾' : '▸';
       box.hidden = !open;
-      if (open) this._chatChangesFillEdits(box, f.entries, `t${turn}`, { withTurn: false });
+      if (open)
+        this._chatChangesFillEdits(box, f.entries, `t${turn}`, {
+          withTurn: false,
+          root: this._chatView?.scroller || null,
+        });
     };
     row.addEventListener('click', () => {
       const open = !s.openFiles.has(key);
@@ -898,9 +1013,19 @@ Object.assign(CodemanApp.prototype, {
 
   // ─── Diffs ───────────────────────────────────────────────────
 
-  /** Fill `box` with one card per edit, loading each edit's diff once. */
-  _chatChangesFillEdits(box, entries, ctx, { withTurn, openButtons = true }) {
+  /**
+   * Fill `box` with one card per edit. Each edit's diff is read once, when its card first comes
+   * near the screen, so a file edited many times does not send all its reads at once.
+   * `ctx` prefixes each card's fold key in `s.unfolded`, so each surface must pass its own (`t<turn>`
+   * in the thread, `panel` in the panel). `withTurn` labels each card with its turn, `openButtons`
+   * adds an Open file button to each card, and `root` is the scroll container the observer watches.
+   */
+  _chatChangesFillEdits(box, entries, ctx, { withTurn, openButtons = true, root = null }) {
     const s = this._chatChanges;
+    box._observer?.disconnect();
+    box._observer = null;
+    const Observer = window.IntersectionObserver;
+    let observer = null;
     const card = this._chatChangesEl('div', 'chat-changes-card');
     for (const e of entries) {
       const head = this._chatChangesEl('div', 'chat-changes-card-head');
@@ -919,37 +1044,82 @@ Object.assign(CodemanApp.prototype, {
       }
       const body = this._chatChangesEl('div', 'chat-changes-card-body');
       card.append(head, body);
-      const cached = s.diffs.get(e.id);
-      if (cached && typeof cached === 'object') {
+      const cached = this._chatChangesCachedResult(s.diffs, e.id);
+      if (cached) {
         this._chatChangesFillDiff(body, cached, `${ctx}:${e.id}`);
-      } else {
-        body.append(this._chatChangesEl('div', 'chat-changes-note', this._chatViewT('Loading…')));
+        continue;
+      }
+      body.append(this._chatChangesEl('div', 'chat-changes-note', this._chatViewT('Loading…')));
+      const load = () =>
         this._chatChangesLoadDiff(e.id).then((d) => {
           if (this._chatChanges === s && body.isConnected) this._chatChangesFillDiff(body, d, `${ctx}:${e.id}`);
         });
+      if (typeof Observer !== 'function') {
+        load();
+        continue;
       }
+      body._loadDiff = load;
+      observer ??= new Observer(
+        (records) => {
+          for (const r of records) {
+            if (!r.isIntersecting) continue;
+            observer.unobserve(r.target);
+            const go = r.target._loadDiff;
+            r.target._loadDiff = null;
+            go?.();
+          }
+        },
+        { root, rootMargin: '200px' }
+      );
+      observer.observe(body);
     }
+    box._observer = observer;
     box.replaceChildren(card);
+  },
+
+  /** Whether a cached value is the Promise of a read still going (a result is a plain object). */
+  _chatChangesPending(value) {
+    return typeof value?.then === 'function';
+  },
+
+  /** The resolved value cached under `key` in `map`, or null while it is absent or still loading. */
+  _chatChangesCachedResult(map, key) {
+    const have = map.get(key);
+    return have && !this._chatChangesPending(have) ? have : null;
+  },
+
+  /**
+   * One read of `url`, cached in `map` under `key` (the pending Promise first, then the result).
+   * `toResult(answer)` maps the answer, or returns a falsy value when it is unusable. A failed read
+   * is not kept, so the next ask tries again.
+   */
+  _chatChangesLoadOnce(map, key, url, toResult) {
+    const s = this._chatChanges;
+    const have = map.get(key);
+    if (have) return this._chatChangesPending(have) ? have : Promise.resolve(have);
+    const p = this._apiJson(url)
+      .catch(() => null)
+      .then((d) => {
+        const out = toResult(d) || { error: true };
+        if (this._chatChanges === s) {
+          if (out.error) map.delete(key);
+          else map.set(key, out);
+        }
+        return out;
+      });
+    map.set(key, p);
+    return p;
   },
 
   /** One edit's diff, cached (an edit never changes). Resolves to `{ diff, truncated }` or `{ error }`. */
   _chatChangesLoadDiff(entryId) {
     const s = this._chatChanges;
-    const sid = s?.sessionId;
-    const have = s?.diffs.get(entryId);
-    if (have) return have instanceof Promise ? have : Promise.resolve(have);
-    const p = this._apiJson(`/api/sessions/${encodeURIComponent(sid)}/edits/${encodeURIComponent(entryId)}`)
-      .catch(() => null)
-      .then((d) => {
-        const out = d && typeof d.diff === 'string' ? { diff: d.diff, truncated: !!d.truncated } : { error: true };
-        if (this._chatChanges === s) {
-          if (out.error) s.diffs.delete(entryId);
-          else s.diffs.set(entryId, out);
-        }
-        return out;
-      });
-    s.diffs.set(entryId, p);
-    return p;
+    return this._chatChangesLoadOnce(
+      s.diffs,
+      entryId,
+      `/api/sessions/${encodeURIComponent(s.sessionId)}/edits/${encodeURIComponent(entryId)}`,
+      (d) => (d && typeof d.diff === 'string' ? { diff: d.diff, truncated: !!d.truncated } : null)
+    );
   },
 
   /** Draw a diff into `body`; a long one folds until "Show all" (remembered by `foldKey`). */
@@ -968,13 +1138,18 @@ Object.assign(CodemanApp.prototype, {
       nodes.push(this._chatChangesEl('div', 'chat-changes-note', this._chatViewT('No text changes')));
     const folded = rows.length > CHAT_CHANGES_FOLD_ROWS && !s.unfolded.has(foldKey);
     const lines = this._chatChangesEl('div', 'chat-changes-lines');
-    lines.append(...(folded ? rows.slice(0, CHAT_CHANGES_FOLD_SHOW) : rows).map((r) => this._chatChangesLine(r)));
+    // A fragment, never `append(...rows)`: a huge diff would exceed the engine's argument limit.
+    const fragment = document.createDocumentFragment();
+    const shownRows = folded ? rows.slice(0, CHAT_CHANGES_FOLD_SHOW) : rows;
+    for (const r of shownRows) fragment.appendChild(this._chatChangesLine(r));
+    lines.appendChild(fragment);
     if (rows.length) nodes.push(lines);
     if (folded) {
       const more = this._chatChangesButton(
         'chat-changes-link chat-changes-more',
         this._chatViewT('Show all {n} lines', { n: String(rows.length) })
       );
+      more.dataset.focusKey = `more:${foldKey}`;
       more.addEventListener('click', () => {
         this._chatChangesHoldPlace(body);
         s.unfolded.add(foldKey);
@@ -1007,6 +1182,11 @@ Object.assign(CodemanApp.prototype, {
 
   // ─── The Changes panel ───────────────────────────────────────
 
+  /**
+   * Draws the panel. The reader's keyboard focus (by `data-focus-key`) and the diff pane's own
+   * nodes survive a redraw: the diff pane is rebuilt only when what it shows changed, so a text
+   * selection and its scroll position stay through a debounced re-read.
+   */
   _chatChangesRenderPanel() {
     const view = this._chatView;
     const s = this._chatChanges;
@@ -1018,23 +1198,44 @@ Object.assign(CodemanApp.prototype, {
       btn.classList.toggle('chat-changes-tab--on', s.tab === tab);
       btn.setAttribute('aria-selected', String(s.tab === tab));
     }
-    const nodes = s.tab === 'git' ? this._chatChangesGitNodes() : this._chatChangesAgentNodes();
-    // Everything from the selected file's head on is the diff side; the rest is the list side.
-    const cut = nodes.findIndex((n) => n.classList?.contains('chat-changes-sel-head'));
-    const listNodes = cut < 0 ? nodes : nodes.slice(0, cut);
-    const diffNodes = cut < 0 ? [] : nodes.slice(cut);
-    const selKey = diffNodes.length ? `${s.tab}:${diffNodes[0].querySelector('.chat-changes-sel-path')?.title}` : '';
+    this._chatChangesRenderGitCount();
+    const { listNodes, diff } = s.tab === 'git' ? this._chatChangesGitNodes() : this._chatChangesAgentNodes();
+    const selKey = diff ? diff.selKey : '';
+    const diffSig = diff ? `${selKey}\u0000${diff.sig}` : '';
+    const active = document.activeElement;
+    const focusKey =
+      active?.dataset?.focusKey && (view.changesList.contains(active) || view.changesDiff.contains(active))
+        ? active.dataset.focusKey
+        : null;
     const listTop = view.changesList.scrollTop;
     const diffTop = view.changesDiff.scrollTop;
     view.changesList.replaceChildren(...listNodes);
-    view.changesDiff.replaceChildren(...diffNodes);
+    const keepDiff = !!diff && diffSig === s.panelDiffSig && view.changesDiff.childElementCount > 0;
+    let diffNodes = [];
+    if (!keepDiff) {
+      for (const box of view.changesDiff.querySelectorAll('.chat-changes-diffbox')) box._observer?.disconnect();
+      diffNodes = diff ? diff.build() : [];
+      view.changesDiff.replaceChildren(...diffNodes);
+    }
+    s.panelDiffSig = diffSig;
     view.changesList.scrollTop = listTop;
     // Another file's diff starts at its top; a redraw of the same one keeps its place.
     view.changesDiff.scrollTop = selKey === s.panelSelKey ? diffTop : 0;
     s.panelSelKey = selKey;
-    view.changesBody.classList.toggle('chat-changes-panel-body--split', diffNodes.length > 0);
+    view.changesBody.classList.toggle('chat-changes-panel-body--split', !!diff);
+    if (focusKey && !view.changesPanel.contains(document.activeElement)) {
+      const again = [...view.changesPanel.querySelectorAll('[data-focus-key]')].find(
+        (el) => el.dataset.focusKey === focusKey
+      );
+      again?.focus({ preventScroll: true });
+    }
   },
 
+  /**
+   * The Claude's edits tab. Returns `{ listNodes, diff }`: `diff` is null while no file is selected,
+   * else `{ selKey, sig, build }`, and `build()` creates the diff side and is called only when
+   * that pane is redrawn.
+   */
   _chatChangesAgentNodes() {
     const s = this._chatChanges;
     const recentN = { n: String(CHAT_CHANGES_RECENT_TURNS) };
@@ -1044,7 +1245,7 @@ Object.assign(CodemanApp.prototype, {
         'chat-changes-scope',
         s.showOlder
           ? this._chatViewT(
-              'Every file Claude and its agents changed with Edit or Write in this session, newest first.'
+              "Every file Claude and its agents changed with Edit or Write that this session's edit history keeps, newest first."
             )
           : this._chatViewT(
               'The files Claude and its agents changed with Edit or Write in the last {n} turns, newest first.',
@@ -1054,17 +1255,29 @@ Object.assign(CodemanApp.prototype, {
     ];
     if (!s.loaded) {
       nodes.push(this._chatChangesEl('div', 'chat-changes-note', this._chatViewT('Loading…')));
-      return nodes;
+      return { listNodes: nodes, diff: null };
     }
     if (s.data?.state === 'error') {
       nodes.push(this._chatChangesEl('div', 'chat-changes-note', this._chatViewT('Could not read the edits')));
-      return nodes;
+      return { listNodes: nodes, diff: null };
+    }
+    // The transcript could not be read: what is listed is only what the store had saved.
+    if (s.data?.state === 'unavailable' && s.data.reason !== 'no-transcript') {
+      const reason = String(s.data.reason || '');
+      nodes.push(
+        this._chatChangesEl(
+          'div',
+          'chat-changes-note',
+          this._chatViewT('Showing saved entries only: {reason}', { reason })
+        )
+      );
     }
     const mainOnly = this._chatChangesMainOnly();
     const label = this._chatChangesEl('label', 'chat-changes-check');
     const box = document.createElement('input');
     box.type = 'checkbox';
     box.checked = mainOnly;
+    box.dataset.focusKey = 'main-only';
     box.addEventListener('change', () => {
       this._chatChangesSetMainOnly(box.checked);
       this._chatChangesRenderPanel();
@@ -1074,6 +1287,7 @@ Object.assign(CodemanApp.prototype, {
     const olderBox = document.createElement('input');
     olderBox.type = 'checkbox';
     olderBox.checked = !!s.showOlder;
+    olderBox.dataset.focusKey = 'older';
     olderBox.addEventListener('change', () => {
       s.showOlder = olderBox.checked;
       this._chatChangesRenderButton();
@@ -1116,10 +1330,18 @@ Object.assign(CodemanApp.prototype, {
       if (f.created) bits.push(this._chatViewT('new file'));
       for (const id of f.agentIds) bits.push(this._chatChangesAgentLabel(id));
       list.append(
-        this._chatChangesListRow(f.relPath, f.path, bits.join(' · '), [f.added, f.removed], f.path === sel, () => {
-          s.selAgent = f.path;
-          this._chatChangesRenderPanel();
-        })
+        this._chatChangesListRow(
+          f.relPath,
+          f.path,
+          bits.join(' · '),
+          [f.added, f.removed],
+          f.path === sel,
+          () => {
+            s.selAgent = f.path;
+            this._chatChangesRenderPanel();
+          },
+          `row:agent:${f.path}`
+        )
       );
     }
     nodes.push(list);
@@ -1127,18 +1349,29 @@ Object.assign(CodemanApp.prototype, {
       nodes.push(this._chatChangesEl('div', 'chat-changes-note', this._chatViewT('Loading older edits…')));
     }
     const chosen = files.find((f) => f.path === sel);
-    if (chosen) {
-      nodes.push(this._chatChangesSelectedHead(chosen.relPath, chosen.path));
-      const box = this._chatChangesEl('div', 'chat-changes-diffbox');
-      this._chatChangesFillEdits(box, chosen.entries, 'panel', { withTurn: true, openButtons: false });
-      nodes.push(box);
-    }
-    return nodes;
+    if (!chosen) return { listNodes: nodes, diff: null };
+    return {
+      listNodes: nodes,
+      diff: {
+        selKey: `agent:${chosen.path}`,
+        sig: chosen.entries.map((e) => `${e.id}:${e.turn ?? ''}`).join(','),
+        build: () => {
+          const box = this._chatChangesEl('div', 'chat-changes-diffbox');
+          this._chatChangesFillEdits(box, chosen.entries, 'panel', {
+            withTurn: true,
+            openButtons: false,
+            root: this._chatView?.changesDiff || null,
+          });
+          return [this._chatChangesSelectedHead(chosen.relPath, chosen.path), box];
+        },
+      },
+    };
   },
 
   /** A selectable row of the panel's list. */
-  _chatChangesListRow(shown, full, meta, counts, selected, onSelect) {
+  _chatChangesListRow(shown, full, meta, counts, selected, onSelect, focusKey) {
     const row = this._chatChangesButton('chat-changes-row chat-changes-row--list');
+    row.dataset.focusKey = focusKey;
     if (selected) row.classList.add('chat-changes-row--on');
     row.setAttribute('aria-pressed', String(selected));
     const text = this._chatChangesEl('span', 'chat-changes-row-text');
@@ -1158,6 +1391,7 @@ Object.assign(CodemanApp.prototype, {
     const path = this._chatChangesEl('span', 'chat-changes-sel-path', shown);
     path.title = full;
     const openBtn = this._chatChangesButton('chat-changes-mini', this._chatViewT('Open file'));
+    openBtn.dataset.focusKey = 'open';
     openBtn.addEventListener('click', () => this._chatChangesOpenFile(full));
     head.append(path, openBtn);
     return head;
@@ -1165,15 +1399,26 @@ Object.assign(CodemanApp.prototype, {
 
   // ─── Uncommitted (git) ───────────────────────────────────────
 
-  async _chatChangesRefreshGit() {
+  /**
+   * Read the Uncommitted tab's status. `fresh` (default true, for a read the reader asked for)
+   * sends `fresh=1`, which skips the server's caches.
+   */
+  async _chatChangesRefreshGit({ fresh = true } = {}) {
     const s = this._chatChanges;
     const sid = s?.sessionId;
-    if (!sid || s.gitLoading) return;
+    if (!sid) return;
+    // A read that is running may have started before the change this call is about, so one more follows it.
+    // That read is fresh when any of the calls it stands for asked for fresh.
+    if (s.gitLoading) {
+      s.gitAgain = true;
+      if (fresh) s.gitAgainFresh = true;
+      return;
+    }
     s.gitLoading = true;
     if (!s.git) this._chatChangesRenderPanel();
     let data = null;
     try {
-      const query = new URLSearchParams(this.gitStatusLimits?.() || {});
+      const query = new URLSearchParams({ ...(this.gitStatusLimits?.() || {}), ...(fresh ? { fresh: '1' } : {}) });
       data = await this._apiJson(`/api/sessions/${encodeURIComponent(sid)}/git-status?${query}`);
     } catch {
       data = null;
@@ -1181,23 +1426,63 @@ Object.assign(CodemanApp.prototype, {
     if (this._chatChanges !== s) return;
     s.gitLoading = false;
     s.git = data && typeof data === 'object' ? data : { state: 'error', repos: [] };
-    // A file's diff may have changed since it was read.
-    s.gitDiffs.clear();
+    // A file's diff may have changed since it was read, so each is read again. The diffs already
+    // read stay on screen meanwhile, so the reader keeps their place.
+    // Only a row of the new list can be drawn, so only its diff is kept.
+    const resolved = new Map([...s.gitDiffs].filter(([, v]) => !this._chatChangesPending(v)));
+    const prev = new Map();
+    for (const { key } of this._chatChangesGitFiles()) {
+      const have = resolved.get(key) || s.gitDiffsPrev.get(key);
+      if (have) prev.set(key, have);
+    }
+    s.gitDiffsPrev = prev;
+    s.gitDiffs = new Map();
+    s.gitDiffFailed = new Set();
     this._chatChangesRenderPanel();
+    if (s.gitAgain) {
+      const again = { fresh: s.gitAgainFresh };
+      s.gitAgain = false;
+      s.gitAgainFresh = false;
+      if (s.panelOpen) await this._chatChangesRefreshGit(again);
+    }
+  },
+
+  /**
+   * The number on the Uncommitted tab: the files git reports as not committed, summed over the
+   * repositories it could read. The count is exact even where git cut the list short. The tab shows
+   * no number before the first read, for a folder outside git and when there is nothing to commit.
+   */
+  _chatChangesRenderGitCount() {
+    const view = this._chatView;
+    const el = view?.changesTabGitCount;
+    if (!el) return;
+    const repos = (this._chatChanges?.git?.repos || []).filter((r) => r.status?.state === 'ok');
+    const n = repos.reduce((sum, r) => sum + (Number(r.status.counts?.uncommitted) || 0), 0);
+    el.hidden = !n;
+    el.textContent = n ? String(n) : '';
+    const title = !n
+      ? ''
+      : n === 1
+        ? this._chatViewT('1 file not committed')
+        : this._chatViewT('{n} files not committed', { n: String(n) });
+    if (title) view.changesTabGit.title = title;
+    else view.changesTabGit.removeAttribute('title');
   },
 
   /** The working tree's changed files across the workspace's repositories, as panel rows. */
   _chatChangesGitFiles() {
-    const repos = (this._chatChanges?.git?.repos || []).filter((r) => r.status?.state === 'ok');
-    const many = repos.length > 1;
+    const all = this._chatChanges?.git?.repos || [];
+    // A repository that could not be read still counts, so a readable one keeps its name prefix.
+    const many = all.length > 1;
     const out = [];
-    for (const repo of repos) {
+    for (const repo of all.filter((r) => r.status?.state === 'ok')) {
       for (const f of repo.status.files || []) {
         const shown = many && repo.path !== '.' ? `${repo.path}/${f.path}` : f.path;
         const root = String(repo.status.repoRoot || '').replace(/\/$/, '');
         out.push({
           key: `${repo.path}\u0000${f.path}\u0000${f.kind}`,
-          repo: repo.path,
+          // The route takes the repository's absolute root, as the Git panel sends it.
+          repo: repo.status.repoRoot,
           path: f.path,
           kind: f.kind,
           worktree: f.worktree,
@@ -1216,6 +1501,43 @@ Object.assign(CodemanApp.prototype, {
     return f.worktree === 'D' ? this._chatViewT('Deleted') : this._chatViewT('Modified');
   },
 
+  /** What the diff of a row compares, by the row's kind (a file can have a staged and an unstaged row). */
+  _chatChangesGitBase(f) {
+    if (f.kind === 'staged') return this._chatViewT('Staged: the index against the last commit');
+    if (f.kind === 'untracked') return this._chatViewT('New file, not tracked by git');
+    if (f.kind === 'conflicted') return this._chatViewT("Conflict: git's combined diff");
+    return this._chatViewT('Not staged: the working tree against the staged version');
+  },
+
+  /** Notes for a list that git cut short: files per repository, and repositories under the folder. */
+  _chatChangesGitTruncation(git) {
+    const notes = [];
+    const cut = (git.repos || []).filter((r) => r.status?.filesTruncated);
+    if (cut.length) {
+      const n = Math.max(...cut.map((r) => (r.status.files || []).length));
+      notes.push(
+        this._chatViewT('Showing only the first {n} changed files of a repository. The Git panel counts them all.', {
+          n: String(n),
+        })
+      );
+    }
+    if (git.reposTruncated) {
+      const n = git.repoLimit || (git.repos || []).length;
+      notes.push(
+        this._chatViewT(
+          'Showing the first {n} repositories under this folder. Raise “Git status: max repositories” in Settings → Bottom bar to see more.',
+          { n: String(n) }
+        )
+      );
+    }
+    return notes.map((text) => this._chatChangesEl('div', 'chat-changes-note', text));
+  },
+
+  /**
+   * The Uncommitted tab. Returns `{ listNodes, diff }`: `diff` is null while no file is selected,
+   * else `{ selKey, sig, build }`, and `build()` creates the diff side and is called only when
+   * that pane is redrawn.
+   */
   _chatChangesGitNodes() {
     const s = this._chatChanges;
     const nodes = [
@@ -1230,77 +1552,101 @@ Object.assign(CodemanApp.prototype, {
     const git = s.git;
     if (!git) {
       nodes.push(this._chatChangesEl('div', 'chat-changes-note', this._chatViewT('Loading…')));
-      return nodes;
+      return { listNodes: nodes, diff: null };
     }
     if (git.state === 'not-a-repo') {
       nodes.push(
         this._chatChangesEl('div', 'chat-changes-note', this._chatViewT('This folder is not in a git repository.'))
       );
-      return nodes;
+      return { listNodes: nodes, diff: null };
     }
     if (git.state !== 'ok') {
       nodes.push(this._chatChangesEl('div', 'chat-changes-note', this._chatViewT('Could not read git status')));
-      return nodes;
+      return { listNodes: nodes, diff: null };
     }
     const files = this._chatChangesGitFiles();
+    const unread = (git.repos || []).filter((r) => r.status?.state === 'error').length;
+    const unreadText =
+      unread === 1
+        ? this._chatViewT('Could not read git status of 1 repository.')
+        : this._chatViewT('Could not read git status of {n} repositories.', { n: String(unread) });
+    const unreadNote = unread ? this._chatChangesEl('div', 'chat-changes-note', unreadText) : null;
     if (files.length === 0) {
-      nodes.push(this._chatChangesEl('div', 'chat-changes-note', this._chatViewT('Nothing uncommitted.')));
-      return nodes;
+      nodes.push(
+        unreadNote || this._chatChangesEl('div', 'chat-changes-note', this._chatViewT('Nothing uncommitted.'))
+      );
+      return { listNodes: nodes, diff: null };
     }
     const sel = files.find((f) => f.key === s.selGit) || files[0];
     const list = this._chatChangesEl('div', 'chat-changes-list');
     for (const f of files) {
       list.append(
-        this._chatChangesListRow(f.shown, f.full, this._chatChangesGitKind(f), null, f === sel, () => {
-          s.selGit = f.key;
-          this._chatChangesRenderPanel();
-        })
+        this._chatChangesListRow(
+          f.shown,
+          f.full,
+          this._chatChangesGitKind(f),
+          null,
+          f === sel,
+          () => {
+            s.selGit = f.key;
+            this._chatChangesRenderPanel();
+          },
+          `row:git:${f.key}`
+        )
       );
     }
-    nodes.push(list, this._chatChangesSelectedHead(sel.shown, sel.full));
-    const card = this._chatChangesEl('div', 'chat-changes-card');
-    const head = this._chatChangesEl('div', 'chat-changes-card-head');
-    head.append(
-      this._chatChangesEl('span', 'chat-changes-card-label', this._chatViewT('Working tree against the last commit'))
-    );
-    const body = this._chatChangesEl('div', 'chat-changes-card-body');
-    card.append(head, body);
-    nodes.push(card);
-    const cached = s.gitDiffs.get(sel.key);
-    if (cached && !(cached instanceof Promise)) this._chatChangesFillDiff(body, cached, `git:${sel.key}`);
-    else {
-      body.append(this._chatChangesEl('div', 'chat-changes-note', this._chatViewT('Loading…')));
+    nodes.push(list, ...this._chatChangesGitTruncation(git));
+    if (unreadNote) nodes.push(unreadNote);
+    const foldKey = `git:${sel.key}`;
+    const failed = s.gitDiffFailed.has(sel.key);
+    const fresh = failed ? null : this._chatChangesCachedResult(s.gitDiffs, sel.key);
+    // While the diff is read again, the earlier one stays drawn.
+    const shown = failed ? { error: true } : fresh || s.gitDiffsPrev.get(sel.key) || null;
+    if (!fresh && !failed) {
+      // The panel redraws when the read ends; its signature leaves an unchanged diff alone. A failed
+      // read is remembered until the next git-status read, so its own redraw does not ask again.
+      // A refresh in between starts a new set; a failure of the read it replaced is not the new read's.
+      const failedSet = s.gitDiffFailed;
       this._chatChangesLoadGitDiff(sel).then((d) => {
-        if (this._chatChanges === s && body.isConnected) this._chatChangesFillDiff(body, d, `git:${sel.key}`);
+        if (this._chatChanges !== s) return;
+        if (d.error && s.gitDiffFailed === failedSet) failedSet.add(sel.key);
+        this._chatChangesRenderPanel();
       });
     }
-    return nodes;
+    return {
+      listNodes: nodes,
+      diff: {
+        selKey: `git:${sel.key}`,
+        sig: shown
+          ? `${shown.error ? 'e' : ''}${shown.binary ? 'b' : ''}${shown.truncated ? 't' : ''}:${shown.diff}`
+          : 'loading',
+        build: () => {
+          const card = this._chatChangesEl('div', 'chat-changes-card');
+          const head = this._chatChangesEl('div', 'chat-changes-card-head');
+          head.append(this._chatChangesEl('span', 'chat-changes-card-label', this._chatChangesGitBase(sel)));
+          const body = this._chatChangesEl('div', 'chat-changes-card-body');
+          card.append(head, body);
+          if (shown) this._chatChangesFillDiff(body, shown, foldKey);
+          else body.append(this._chatChangesEl('div', 'chat-changes-note', this._chatViewT('Loading…')));
+          return [this._chatChangesSelectedHead(sel.shown, sel.full), card];
+        },
+      },
+    };
   },
 
   _chatChangesLoadGitDiff(f) {
     const s = this._chatChanges;
-    const have = s.gitDiffs.get(f.key);
-    if (have) return have instanceof Promise ? have : Promise.resolve(have);
     const query = new URLSearchParams({
       ...(this.gitStatusLimits?.() || {}),
       repo: f.repo,
       path: f.path,
       kind: f.kind,
     });
-    const p = this._apiJson(`/api/sessions/${encodeURIComponent(s.sessionId)}/git-diff?${query}`)
-      .catch(() => null)
-      .then((d) => {
-        const out =
-          d && typeof d.diff === 'string'
-            ? { diff: d.diff, truncated: !!d.truncated, binary: !!d.binary }
-            : { error: true };
-        if (this._chatChanges === s) {
-          if (out.error) s.gitDiffs.delete(f.key);
-          else s.gitDiffs.set(f.key, out);
-        }
-        return out;
-      });
-    s.gitDiffs.set(f.key, p);
-    return p;
+    return this._chatChangesLoadOnce(
+      s.gitDiffs,
+      f.key,
+      `/api/sessions/${encodeURIComponent(s.sessionId)}/git-diff?${query}`,
+      (d) => (d && typeof d.diff === 'string' ? { diff: d.diff, truncated: !!d.truncated, binary: !!d.binary } : null)
+    );
   },
 });

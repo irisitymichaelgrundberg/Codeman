@@ -243,8 +243,8 @@
     // The changed files under each reply and the Changes panel (chat-view-changes.js), and their
     // App Settings row. Edit, Deleted, Loading… and Main agent only have entries elsewhere.
     'Show changed files in Chat view': '在聊天视图中显示更改的文件',
-    'Under each reply, list the files Claude changed in that turn, each with its diff. A Changes button opens a panel with every edit of the session and the uncommitted changes from git. Not on phones or in Docker cases.':
-      '在每条回复下列出 Claude 在该轮中更改的文件及其差异。“更改”按钮会打开一个面板，显示本会话的每次编辑以及 git 中未提交的更改。不适用于手机和 Docker 案例。',
+    "Under Claude's last reply of each turn that changed files, list those files, each with its diff. A Changes button opens a panel with the edits of the latest turns, all of them on request, and the uncommitted changes from git. Not on phones or in Docker cases.":
+      '在 Claude 每一轮中更改了文件的最后一条回复下，列出这些文件及其差异。“更改”按钮会打开一个面板，显示最近几轮的编辑（可按需显示全部）以及 git 中未提交的更改。不适用于手机和 Docker 案例。',
     Changes: '更改',
     "Claude's edits": 'Claude 的编辑',
     Uncommitted: '未提交',
@@ -260,6 +260,7 @@
     'Open in the Changes panel': '在更改面板中打开',
     new: '新建',
     'new file': '新文件',
+    'New file': '新文件',
     Agent: '智能体',
     'Agent: {what}': '智能体：{what}',
     'Turn {n}': '第 {n} 轮',
@@ -271,8 +272,8 @@
     'No text changes': '没有文本更改',
     'Show all {n} lines': '显示全部 {n} 行',
     'This diff was cut: it is too long to keep whole.': '此差异已截断：内容太长，无法完整保留。',
-    'Every file Claude and its agents changed with Edit or Write in this session, newest first.':
-      'Claude 及其智能体在本会话中通过 Edit 或 Write 更改的每个文件，最新的在前。',
+    "Every file Claude and its agents changed with Edit or Write that this session's edit history keeps, newest first.":
+      'Claude 及其智能体通过 Edit 或 Write 更改、且本会话的编辑历史保留的每个文件，最新的在前。',
     'Could not read the edits': '无法读取编辑',
     'No file changes yet.': '暂无文件更改。',
     'Show older edits': '显示更早的编辑',
@@ -288,7 +289,18 @@
     'This folder is not in a git repository.': '此文件夹不在 git 仓库中。',
     'Could not read git status': '无法读取 git 状态',
     'Nothing uncommitted.': '没有未提交的内容。',
-    'Working tree against the last commit': '工作区与最近一次提交的对比',
+    'Could not read git status of {n} repositories.': '无法读取 {n} 个仓库的 git 状态。',
+    'Could not read git status of 1 repository.': '无法读取 1 个仓库的 git 状态。',
+    '1 file not committed': '1 个文件未提交',
+    '{n} files not committed': '{n} 个文件未提交',
+    'Staged: the index against the last commit': '已暂存：暂存区与最近一次提交的对比',
+    'Not staged: the working tree against the staged version': '未暂存：工作区与暂存版本的对比',
+    'New file, not tracked by git': '新文件，尚未被 git 跟踪',
+    "Conflict: git's combined diff": '冲突：git 的合并差异',
+    'Showing only the first {n} changed files of a repository. The Git panel counts them all.':
+      '仅显示仓库中前 {n} 个更改的文件。Git 面板会统计全部。',
+    'Showing the first {n} repositories under this folder. Raise “Git status: max repositories” in Settings → Bottom bar to see more.':
+      '仅显示此文件夹下的前 {n} 个仓库。要查看更多，请在“设置 → 底部栏”中调高“Git 状态：最多仓库数”。',
     'Answer the question from {agent} first.': '请先回答 {agent} 的问题。',
     "Unsent text in the terminal's input box:": '终端输入框里有未发送的文字：',
     "Throw away the unsent text in the terminal's input box": '丢弃终端输入框里未发送的文字',

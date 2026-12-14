@@ -194,3 +194,41 @@ describe('the question card', () => {
     }
   });
 });
+
+describe('the chat view changes module in zh-CN', () => {
+  const source = readFileSync(resolve(import.meta.dirname, '../src/web/public/chat-view-changes.js'), 'utf8');
+  const strings = new Set<string>();
+  for (const m of source.matchAll(/_chatViewT\(\s*(?:'((?:[^'\\]|\\.)*)'|"((?:[^"\\]|\\.)*)")/g)) {
+    strings.add((m[1] ?? m[2]).replace(/\\'/g, "'"));
+  }
+  const vars: Record<string, string> = { n: '7', what: 'W', reason: 'R' };
+  const english = (text: string) => text.replace(/\{(\w+)\}/g, (_, k: string) => vars[k] ?? `{${k}}`);
+
+  it('finds the strings the module draws', () => {
+    expect(strings.size).toBeGreaterThan(40);
+    expect(strings.has('New file')).toBe(true);
+  });
+
+  it('translates every string the module draws', () => {
+    const untranslated = [...strings].filter((text) => {
+      const out = api.t(text, vars);
+      return out === english(text) || !CJK.test(out);
+    });
+    expect(untranslated).toEqual([]);
+  });
+});
+
+describe('the App Settings row for changed files in the chat view', () => {
+  it('translates its label and its description, read from index.html', () => {
+    const html = new JSDOM(readFileSync(resolve(import.meta.dirname, '../src/web/public/index.html'), 'utf8')).window
+      .document;
+    const row = html.querySelector('#appSettingsChatViewChanges')!.closest('.set-row')!;
+    for (const cls of ['.set-row-label', '.set-row-desc']) {
+      const english = row.querySelector(cls)!.textContent!.trim();
+      expect(english.length, cls).toBeGreaterThan(0);
+      const out = api.t(english);
+      expect(out, cls).not.toBe(english);
+      expect(out, cls).toMatch(CJK);
+    }
+  });
+});

@@ -370,12 +370,13 @@ The chat view can show which files Claude changed, as Claude Code's own diff vie
 per-device setting `chatViewChanges` turns it on, and it is off until a device turns it on.
 `chat-view-changes.js` draws it in two places:
 
-- Under each reply of Claude's whose turn changed files, a line such as "Changed 3 files
+- Under Claude's last reply of each turn that changed files, a line such as "Changed 3 files
   +6 −6". It opens the turn's files, and each file opens its diff in the conversation.
-- A Changes button beside the Chat / Terminal switch, which opens a panel beside the
+- A Changes button at the top right, left of the Chat / Terminal switch while that shows and in its place otherwise, which opens a panel beside the
   conversation. Its first tab, "Claude's edits", lists the files Claude and its agents
   changed in the last 5 turns, newest first, and shows each edit of the selected file. The
-  "Show older edits" box reads the rest of the transcript and lists every edit of the session.
+  "Show older edits" box reads the rest of the transcript and lists every edit the session's
+  edit history keeps, which is at most the newest 500 edits and 4 MiB of diff text.
   The file list and the selected file's diff scroll separately, and the line between them can be
   dragged. Its second
   tab, "Uncommitted", shows the working tree against the last commit, from git. Dragging the
@@ -383,15 +384,17 @@ per-device setting `chatViewChanges` turns it on, and it is off until a device t
 
 Claude's edits come from the Edit history store, through the routes the Edit history panel
 uses. The chat view asks for a read when it starts showing a session, after a tool that can
-change files ends, and when a turn ends. It reads one edit's diff when the user opens it. The
-Uncommitted tab uses the Git panel's routes and reads only while the tab is open.
+change files ends, and when a turn ends. It reads an edit's diff when that edit's card first comes near the screen: in a file the user opens under a reply, or in the file the panel selects, which is the newest until the user picks another. The
+Uncommitted tab uses the Git panel's routes. Git status is read while the panel is open on either
+tab, so the Uncommitted tab can show how many files are not committed; a file's git diff is read
+only while that tab is open.
 
 The browser decides which turn an edit belongs to. An edit belongs to the latest turn whose
 first message is at or before the edit's time. An edit from before the first turn on screen,
-such as one made before a `/clear`, shows only in the panel. After a `/rewind`, edits made on
-the abandoned branch are counted in the turn that was running at that time. Matching edits to
-turns by the tool call's id would fix that, once the conversation reader reports tool calls
-(Phase 2).
+such as one made before a `/clear`, shows only in the panel, and only once "Show older edits" is checked. After a `/rewind` the abandoned
+turns leave the screen, so their edits count in the last kept turn that started before them.
+Matching edits to turns by the tool call's id would fix that, once the conversation reader
+reports tool calls (Phase 2).
 
 Neither source reads a Docker session, so a Docker session shows no changed files.
 
@@ -432,7 +435,7 @@ is off.
 
 ## Phases
 
-1. **Live chat view**, in five steps that each work on their own:
+1. **Live chat view**, in steps that each work on their own:
    1. **Read.** Add the Chat/Terminal toggle, the setting that hides it and the
       default-view setting. Broadcast transcript updates as a throttled SSE event,
       render the full conversation with the Response Viewer's pipeline, and refetch it
@@ -448,6 +451,9 @@ is off.
    5. **The statusline** under the message box.
    6. **Questions.** Answer Claude's question and permission dialogs in a card above
       the message box, through the Approvals Inbox, one step of the dialog at a time.
+   7. **Changed files.** Show the files each turn changed under Claude's last reply of the
+      turn, and a Changes panel beside the conversation with Claude's edits and the
+      uncommitted changes (see Changed files and their diffs).
 2. **Tool activity.** Extend the transcript parser with tool messages and render each
    turn's calls as one expandable summary line.
 3. **Scale and reach.** Add incremental fetching with a cursor. Extend the view to

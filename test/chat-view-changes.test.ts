@@ -5,8 +5,8 @@
  * - The pure helpers (`CodemanChatChanges`): an edit belongs to the latest turn that started at
  *   or before it, one from before the first turn on screen belongs to none, images are left out,
  *   files add up their edits, and diff rows carry the line numbers their hunk headers give.
- * - Under each reply of Claude's whose turn changed files, one "Changed N files" line; it opens
- *   the files, and a file opens its diff, read once from the Edit history route.
+ * - Under the last reply of Claude's in each turn that changed files, one "Changed N files" line;
+ *   it opens the files, and a file opens its diff, read once from the Edit history route.
  * - Paths and diffs are untrusted text and are drawn as text.
  * - The per-device setting is off unless it is `true`, and a Docker session never gets it: no
  *   button, no lines, no request.
@@ -80,17 +80,19 @@ const MESSAGES = [
   { role: 'assistant', text: 'nothing to do', turn: 3, timestamp: iso('10:10:20') },
 ];
 
+// Newest first, as the server sends them.
 const ENTRIES: Entry[] = [
-  entry('e0', '09:59:00', 'src/old.ts'),
-  entry('e1', '10:00:10', 'src/a.ts', { added: 2, removed: 1 }),
-  entry('e2', '10:00:20', 'src/<b>x</b>.ts', { added: 3, removed: 0 }),
-  entry('e3', '10:05:30', 'src/a.ts', { added: 1, removed: 4 }),
-  entry('e4', '10:05:40', 'out/plot.png', { kind: 'image' }),
   entry('e5', '10:05:50', 'docs/d.md', { agentId: 'ag1', created: true, tool: 'Write', added: 5, removed: 0 }),
+  entry('e4', '10:05:40', 'out/plot.png', { kind: 'image' }),
+  entry('e3', '10:05:30', 'src/a.ts', { added: 1, removed: 4 }),
+  entry('e2', '10:00:20', 'src/<b>x</b>.ts', { added: 3, removed: 0 }),
+  entry('e1', '10:00:10', 'src/a.ts', { added: 2, removed: 1 }),
+  entry('e0', '09:59:00', 'src/old.ts'),
 ];
 
 const DIFF = '@@ -10,3 +10,3 @@\n keep\n-old <i>line</i>\n+new line\n keep2';
 
+const GIT_ROOT = '/work/proj';
 const GIT = {
   state: 'ok',
   repos: [
@@ -99,7 +101,7 @@ const GIT = {
       path: '.',
       status: {
         state: 'ok',
-        repoRoot: '/work',
+        repoRoot: GIT_ROOT,
         files: [
           { path: 'src/a.ts', index: '.', worktree: 'M', kind: 'unstaged' },
           { path: '.changeset/x.md', index: '?', worktree: '?', kind: 'untracked' },
@@ -116,6 +118,8 @@ function load(
     entries?: Entry[];
     /** Entries each `POST .../edits/older` adds, one block per call. */
     olderBlocks?: Entry[][];
+    /** The git-status answer. */
+    git?: unknown;
   } = {}
 ) {
   const dom = new JSDOM(
@@ -133,8 +137,36 @@ function load(
   const settings = opts.settings ?? { chatViewChanges: true };
   let stored = [...(opts.entries ?? ENTRIES)];
   const older = [...(opts.olderBlocks ?? [])];
+  /** Knobs a test turns while the session runs. */
+  const ctl = {
+    listState: 'ok',
+    listReason: undefined as string | undefined,
+    olderState: 'ok',
+    editsFail: false,
+    diffFail: false,
+    gitDiffFail: false,
+    gitStatusFail: false,
+    /** Replaces the git-status answer while set. */
+    git: undefined as unknown,
+    diff: DIFF,
+    /** While set, git diffs answer only once it resolves. */
+    holdGitDiff: null as Promise<void> | null,
+    /** While set, the git-status answer comes only once it resolves. */
+    holdGitStatus: null as Promise<void> | null,
+    /** While set, the edits list answers only once it resolves. */
+    holdEdits: null as Promise<void> | null,
+    /** While set, edit diffs answer only once it resolves. */
+    holdDiff: null as Promise<void> | null,
+    /** While set, `POST .../edits/older` answers only once it resolves. */
+    holdOlder: null as Promise<void> | null,
+    /** Adds an edit to what the server holds (newest first). */
+    add: (e: Entry) => {
+      stored = [e, ...stored];
+    },
+  };
   const list = () => ({
-    state: 'ok',
+    state: ctl.listState,
+    reason: ctl.listReason,
     backfillTruncated: older.length > 0,
     agents: { ag1: { description: 'Update docs', agentType: 'general' } },
     entries: stored,
@@ -142,14 +174,39 @@ function load(
   const apiJson = vi.fn(async (path: string) => {
     if (path.includes('/last-response')) return { messages: opts.messages ?? MESSAGES };
     if (path.endsWith('/composer-read')) return { read: true };
-    if (path.includes('/edits?sync=1')) return list();
-    if (path.endsWith('/edits/older')) {
-      stored = [...(older.shift() ?? []), ...stored];
+    if (path.includes('/edits?sync=1')) {
+      const hold = ctl.holdEdits;
+      if (hold) await hold;
+      if (ctl.editsFail) throw new Error('offline');
       return list();
     }
-    if (path.includes('/edits/')) return { diff: DIFF, truncated: false };
-    if (path.includes('/git-status')) return GIT;
-    if (path.includes('/git-diff')) return { diff: DIFF, truncated: false, binary: false };
+    if (path.endsWith('/edits/older')) {
+      if (ctl.holdOlder) await ctl.holdOlder;
+      // The older entries are the oldest, so they go at the end of a newest-first list.
+      stored = [...stored, ...(older.shift() ?? [])];
+      return { ...list(), state: ctl.olderState };
+    }
+    if (path.includes('/edits/')) {
+      if (ctl.holdDiff) await ctl.holdDiff;
+      if (ctl.diffFail) throw new Error('offline');
+      return { diff: ctl.diff, truncated: false };
+    }
+    if (path.includes('/git-status')) {
+      if (ctl.holdGitStatus) await ctl.holdGitStatus;
+      if (ctl.gitStatusFail) throw new Error('offline');
+      return ctl.git ?? opts.git ?? GIT;
+    }
+    if (path.includes('/git-diff')) {
+      // The knobs are read when the call starts, so a test can change them for the next call.
+      const hold = ctl.holdGitDiff;
+      const fail = ctl.gitDiffFail;
+      if (hold) await hold;
+      if (fail) throw new Error('offline');
+      // The route takes the repository's absolute root only; anything else is a 404.
+      const repo = new URLSearchParams(path.split('?')[1]).get('repo');
+      if (repo !== GIT_ROOT) throw new Error('404');
+      return { diff: DIFF, truncated: false, binary: false };
+    }
     return null;
   });
   // The app's own methods the two modules call, reduced to what these tests need.
@@ -180,7 +237,7 @@ function load(
     terminal: { focus: vi.fn() },
   }) as Record<string, any>;
   const helpers = (win as unknown as { CodemanChatChanges: Helpers }).CodemanChatChanges;
-  return { win, app, apiJson, helpers };
+  return { win, app, apiJson, helpers, ctl };
 }
 
 const settle = async () => {
@@ -208,12 +265,32 @@ describe('CodemanChatChanges helpers', () => {
 
   it('adds up the edits of one file, and orders the files by their last edit on request', () => {
     const { helpers } = load();
-    const files = helpers.files(ENTRIES.slice(1));
+    const files = helpers.files(ENTRIES.filter((e) => e.id !== 'e0'));
     expect(files.map((f) => f.path)).toEqual(['/work/src/a.ts', '/work/src/<b>x</b>.ts', '/work/docs/d.md']);
     expect(files[0]).toMatchObject({ added: 3, removed: 5 });
     expect(files[0].entries.map((e) => e.id)).toEqual(['e1', 'e3']);
     expect(files[2]).toMatchObject({ created: true, agentIds: ['ag1'] });
-    expect(helpers.files(ENTRIES.slice(1), true).map((f) => f.path)[0]).toBe('/work/docs/d.md');
+    expect(
+      helpers
+        .files(
+          ENTRIES.filter((e) => e.id !== 'e0'),
+          true
+        )
+        .map((f) => f.path)[0]
+    ).toBe('/work/docs/d.md');
+  });
+
+  it('orders by the last edit, not the first, when asked for newest first', () => {
+    const { helpers } = load();
+    // x was first edited before everything else and last edited after everything else.
+    const list = [
+      entry('x2', '10:30:00', 'x.ts'),
+      entry('z1', '10:05:00', 'z.ts'),
+      entry('y1', '10:00:00', 'y.ts'),
+      entry('x1', '09:00:00', 'x.ts'),
+    ];
+    expect(helpers.files(list, true).map((f) => f.relPath)).toEqual(['x.ts', 'z.ts', 'y.ts']);
+    expect(helpers.files(list).map((f) => f.relPath)).toEqual(['x.ts', 'y.ts', 'z.ts']);
   });
 
   it("numbers diff rows from the hunk headers and drops git's file header", () => {
@@ -233,6 +310,36 @@ describe('CodemanChatChanges helpers', () => {
       { kind: 'meta', o: '', n: '', text: 'Binary files a/x and b/x differ' },
     ]);
   });
+
+  it("reads git's combined diff of a conflicted file, with the new line numbers only", () => {
+    const { helpers } = load();
+    const rows = helpers.diffRows(
+      [
+        'diff --cc c.txt',
+        'index 1..2..3',
+        '--- a/c.txt',
+        '+++ b/c.txt',
+        '@@@ -1 -1 +1,5 @@@',
+        '++<<<<<<< HEAD',
+        ' +ours',
+        '++=======',
+        '+ theirs',
+        '++>>>>>>> other',
+        ' -gone',
+        '  kept',
+      ].join('\n')
+    );
+    expect(rows.map((r) => [r.kind, r.o, r.n, r.text])).toEqual([
+      ['hunk', '', '', '@@@ -1 -1 +1,5 @@@'],
+      ['add', '', '1', '<<<<<<< HEAD'],
+      ['add', '', '2', 'ours'],
+      ['add', '', '3', '======='],
+      ['add', '', '4', 'theirs'],
+      ['add', '', '5', '>>>>>>> other'],
+      ['del', '', '', 'gone'],
+      ['ctx', '', '6', 'kept'],
+    ]);
+  });
 });
 
 describe('changed files under the replies', () => {
@@ -249,6 +356,20 @@ describe('changed files under the replies', () => {
     expect(thread.querySelector('.rv-msg-assistant[data-turn="3"] .chat-changes')).toBeNull();
     // The i18n observer must not rewrite paths and diffs.
     expect(one.hasAttribute('data-i18n-skip')).toBe(true);
+  });
+
+  it("puts the line under the last of a turn's replies, not the first", async () => {
+    const messages = [
+      ...MESSAGES.slice(0, 2),
+      { role: 'assistant', text: 'and more', turn: 1, timestamp: iso('10:00:50') },
+      ...MESSAGES.slice(2),
+    ];
+    const { app } = load({ messages });
+    await showChat(app);
+    const replies = app._chatView.thread.querySelectorAll('.rv-msg-assistant[data-turn="1"]');
+    expect(replies).toHaveLength(2);
+    expect(replies[0].querySelector('.chat-changes')).toBeNull();
+    expect(replies[1].querySelector(':scope > .chat-changes')).not.toBeNull();
   });
 
   it('opens the files, then a diff read once from the edit history route, all as text', async () => {
@@ -315,6 +436,62 @@ describe('changed files under the replies', () => {
       vi.useRealTimers();
     }
   });
+
+  it("updates a turn's block in place, so an open diff keeps its nodes and focus", async () => {
+    const { win, app, ctl } = load();
+    await showChat(app);
+    const thread = app._chatView.thread as HTMLElement;
+    const block = () => thread.querySelector('.rv-msg-assistant[data-turn="1"] > .chat-changes') as HTMLElement;
+    (block().querySelector('.chat-changes-toggle') as HTMLButtonElement).click();
+    const row = block().querySelector('.chat-changes-row') as HTMLButtonElement;
+    row.click();
+    await settle();
+    const box = block().querySelector('.chat-changes-diffbox');
+    const lines = box!.querySelector('.chat-changes-lines');
+    expect(lines).not.toBeNull();
+    row.focus();
+    expect(win.document.activeElement).toBe(row);
+
+    ctl.add(entry('e6', '10:00:30', 'src/c.ts'));
+    await app._chatChangesRefresh();
+    await settle();
+    expect(block().querySelectorAll('.chat-changes-row')).toHaveLength(3);
+    expect(block().querySelector('.chat-changes-summary')!.textContent).toBe('Changed 3 files');
+    expect(block().querySelector('.chat-changes-row')).toBe(row);
+    expect(win.document.activeElement).toBe(row);
+    expect(block().querySelector('.chat-changes-diffbox')).toBe(box);
+    expect(box!.querySelector('.chat-changes-lines')).toBe(lines);
+    // The link still opens the panel on the turn's first file, from the latest edits.
+    (block().querySelector('.chat-changes-link') as HTMLButtonElement).click();
+    expect(app._chatView.changesPanel.hidden).toBe(false);
+    const first = (block().querySelector('.chat-changes-file') as any)._path as string;
+    expect(app._chatChanges.selAgent).toBe(first);
+    const on = app._chatView.changesList.querySelector('.chat-changes-row--on') as HTMLElement;
+    expect(on.querySelector('.chat-changes-path')!.getAttribute('title')).toBe(first);
+  });
+
+  it('redraws the row of a file that a drawn block lists when one more edit changes that file', async () => {
+    const { app, ctl } = load();
+    await showChat(app);
+    const thread = app._chatView.thread as HTMLElement;
+    const block = () => thread.querySelector('.rv-msg-assistant[data-turn="1"] > .chat-changes') as HTMLElement;
+    (block().querySelector('.chat-changes-toggle') as HTMLButtonElement).click();
+    const wraps = () => [...block().querySelectorAll(':scope .chat-changes-file')] as HTMLElement[];
+    (wraps()[0].querySelector('.chat-changes-row') as HTMLButtonElement).click();
+    await settle();
+    const other = wraps()[1];
+    expect(wraps()[0].querySelectorAll('.chat-changes-card-body')).toHaveLength(1);
+    expect(wraps()[0].querySelector('.chat-changes-row')!.textContent).toContain('+2');
+
+    ctl.add(entry('e6', '10:00:30', 'src/a.ts', { added: 7, removed: 2 }));
+    await app._chatChangesRefresh();
+    await settle();
+    const row = wraps()[0].querySelector('.chat-changes-row')!;
+    expect(row.textContent).toContain('+9');
+    expect(row.textContent).toContain('−3');
+    expect(wraps()[0].querySelectorAll('.chat-changes-card-body')).toHaveLength(2);
+    expect(wraps()[1]).toBe(other);
+  });
 });
 
 describe('the Changes panel', () => {
@@ -353,14 +530,16 @@ describe('the Changes panel', () => {
     view.changesBtn.click();
     view.changesTabGit.click();
     await settle();
-    expect(apiJson.mock.calls.some(([p]) => p === '/api/sessions/s1/git-status?maxRepos=12')).toBe(true);
+    expect(apiJson.mock.calls.some(([p]) => p === '/api/sessions/s1/git-status?maxRepos=12&fresh=1')).toBe(true);
     const metas = [...view.changesBody.querySelectorAll('.chat-changes-meta')].map((m) => m.textContent);
     expect(metas).toEqual(['Modified', 'Untracked']);
     const diffCall = apiJson.mock.calls.find(([p]) => String(p).includes('/git-diff'))![0] as string;
     const q = new URLSearchParams(diffCall.split('?')[1]);
-    expect([q.get('repo'), q.get('path'), q.get('kind')]).toEqual(['.', 'src/a.ts', 'unstaged']);
+    // The repository goes as its absolute root, the way the Git panel sends it.
+    expect([q.get('repo'), q.get('path'), q.get('kind')]).toEqual([GIT_ROOT, 'src/a.ts', 'unstaged']);
+    expect(view.changesDiff.querySelector('.chat-changes-line--add')).not.toBeNull();
     (view.changesBody.querySelector('.chat-changes-sel-head .chat-changes-mini') as HTMLButtonElement).click();
-    expect(app.openFilePreview).toHaveBeenCalledWith('/work/src/a.ts', 's1');
+    expect(app.openFilePreview).toHaveBeenCalledWith(`${GIT_ROOT}/src/a.ts`, 's1');
   });
 });
 
@@ -376,7 +555,7 @@ describe('resizing the Changes panel', () => {
   });
 
   it('is a separator that the arrow keys move, remembered on this device, and double-click resets', async () => {
-    const { win, app } = load();
+    const { win, app, helpers } = load();
     await showChat(app);
     const view = app._chatView;
     const panel = view.changesPanel as HTMLElement;
@@ -400,6 +579,10 @@ describe('resizing the Changes panel', () => {
     expect(panel.style.getPropertyValue('--chat-changes-width')).toBe('392px');
     handle.dispatchEvent(new win.KeyboardEvent('keydown', { key: 'End', bubbles: true }));
     expect(panel.style.getPropertyValue('--chat-changes-width')).toBe('1040px');
+    handle.dispatchEvent(new win.KeyboardEvent('keydown', { key: 'Home', bubbles: true }));
+    expect(panel.style.getPropertyValue('--chat-changes-width')).toBe(`${helpers.clampWidth(0, 1400)}px`);
+    expect(panel.style.getPropertyValue('--chat-changes-width')).toBe('300px');
+    handle.dispatchEvent(new win.KeyboardEvent('keydown', { key: 'End', bubbles: true }));
 
     // Closed and opened again, the panel keeps the width this device chose.
     view.changesBtn.click();
@@ -421,7 +604,9 @@ describe('"Show older edits"', () => {
     { role: 'user', text: `ask ${t}`, turn: t, timestamp: iso(hms(t, 0)) },
     { role: 'assistant', text: `did ${t}`, turn: t, timestamp: iso(hms(t, 30)) },
   ]);
-  const edits = turns.map((t) => entry(`t${t}`, hms(t, 10), `f${t}.ts`));
+  // Newest first, as the server sends them: edits[0] is turn 7's.
+  const edits = turns.map((t) => entry(`t${t}`, hms(t, 10), `f${t}.ts`)).reverse();
+  const turnEdit = (t: number) => edits.find((e) => e.id === `t${t}`)!;
   const listed = (view: Record<string, any>) =>
     [...view.changesBody.querySelectorAll('.chat-changes-list .chat-changes-path')].map((p) => p.textContent);
   const olderBox = (view: Record<string, any>) =>
@@ -441,8 +626,8 @@ describe('"Show older edits"', () => {
     const before = entry('b1', '09:00:00', 'before.ts');
     const { app, apiJson } = load({
       messages: MANY,
-      entries: edits.slice(2),
-      olderBlocks: [[edits[1]], [before, edits[0]]],
+      entries: edits.slice(0, 5),
+      olderBlocks: [[turnEdit(2)], [turnEdit(1), before]],
     });
     await showChat(app);
     const view = app._chatView;
@@ -466,18 +651,58 @@ describe('"Show older edits"', () => {
     expect(view.changesCount.textContent).toBe('5');
   });
 
-  it("turns itself on when an older turn opens the panel, so that turn's files are listed", async () => {
-    const { app } = load({ messages: MANY, entries: edits });
+  it('turns itself on and reads the older blocks when an older turn opens the panel', async () => {
+    const before = entry('b1', '09:00:00', 'before.ts');
+    const { app, apiJson } = load({ messages: MANY, entries: edits, olderBlocks: [[before]] });
     await showChat(app);
     const view = app._chatView;
+    expect(view.changesCount.textContent).toBe('5');
     const block = view.thread.querySelector('.rv-msg-assistant[data-turn="1"] > .chat-changes') as HTMLElement;
     (block.querySelector('.chat-changes-link') as HTMLButtonElement).click();
     expect(olderBox(view).checked).toBe(true);
     expect(view.changesBody.querySelector('.chat-changes-sel-path')!.textContent).toBe('f1.ts');
+    await settle();
+    expect(apiJson.mock.calls.filter(([p]) => String(p).endsWith('/edits/older'))).toHaveLength(1);
+    expect(view.changesCount.textContent).toBe('8');
+  });
+
+  it('asks only once when the older read fails, and says the transcript could not be read', async () => {
+    const { app, apiJson, ctl } = load({ messages: MANY, entries: edits, olderBlocks: [[], [], []] });
+    ctl.olderState = 'unavailable';
+    ctl.listReason = 'EACCES';
+    await showChat(app);
+    const view = app._chatView;
+    view.changesBtn.click();
+    olderBox(view).click();
+    await settle();
+    expect(apiJson.mock.calls.filter(([p]) => String(p).endsWith('/edits/older'))).toHaveLength(1);
+    expect(view.changesBody.querySelector('.chat-changes-note')!.textContent).toBe(
+      'Showing saved entries only: EACCES'
+    );
+  });
+
+  it('stops reading older blocks when Chat stops showing the session', async () => {
+    const { app, apiJson, ctl } = load({
+      messages: MANY,
+      entries: edits.slice(0, 5),
+      olderBlocks: [[turnEdit(2)], [turnEdit(1)]],
+    });
+    let release!: () => void;
+    ctl.holdOlder = new Promise<void>((r) => (release = r));
+    await showChat(app);
+    const view = app._chatView;
+    view.changesBtn.click();
+    olderBox(view).click();
+    await settle();
+    expect(apiJson.mock.calls.filter(([p]) => String(p).endsWith('/edits/older'))).toHaveLength(1);
+    app.setChatViewMode('s1', 'terminal');
+    release();
+    await settle();
+    expect(apiJson.mock.calls.filter(([p]) => String(p).endsWith('/edits/older'))).toHaveLength(1);
   });
 
   it('says so when the latest turns changed nothing', async () => {
-    const { app } = load({ messages: MANY, entries: edits.slice(0, 1) });
+    const { app } = load({ messages: MANY, entries: [turnEdit(1)] });
     await showChat(app);
     const view = app._chatView;
     view.changesBtn.click();
@@ -485,6 +710,29 @@ describe('"Show older edits"', () => {
     expect(view.changesBody.querySelector('.chat-changes-note')!.textContent).toBe(
       'No file changes in the last 5 turns.'
     );
+  });
+
+  it('reads the older blocks again when Chat shows the session after the read was stopped', async () => {
+    const { app, apiJson, ctl } = load({
+      messages: MANY,
+      entries: edits.slice(0, 5),
+      olderBlocks: [[turnEdit(2)], [turnEdit(1)]],
+    });
+    let release!: () => void;
+    ctl.holdOlder = new Promise<void>((r) => (release = r));
+    await showChat(app);
+    const view = app._chatView;
+    view.changesBtn.click();
+    olderBox(view).click();
+    await settle();
+    const older = () => apiJson.mock.calls.filter(([p]) => String(p).endsWith('/edits/older')).length;
+    expect(older()).toBe(1);
+    app.setChatViewMode('s1', 'terminal');
+    release();
+    await settle();
+    expect(older()).toBe(1);
+    await showChat(app);
+    expect(older()).toBe(2);
   });
 });
 
@@ -566,6 +814,10 @@ describe('the split between the file list and the diff', () => {
     split.dispatchEvent(new win.KeyboardEvent('keydown', { key: 'End', bubbles: true }));
     expect(share()).toBe(`${((580 / 709) * 100).toFixed(2)}%`);
     expect(split.getAttribute('aria-valuemax')).toBe('580');
+    // Home goes to the list's minimum share.
+    split.dispatchEvent(new win.KeyboardEvent('keydown', { key: 'Home', bubbles: true }));
+    expect(share()).toBe(`${((72 / 709) * 100).toFixed(2)}%`);
+    split.dispatchEvent(new win.KeyboardEvent('keydown', { key: 'End', bubbles: true }));
 
     // Closed and opened again, the panel keeps the share this device chose.
     view.changesBtn.click();
@@ -620,5 +872,652 @@ describe('the open or closed panel', () => {
     await showChat(app, 's5');
     expect(app._chatView.changesPanel.hidden).toBe(true);
     expect(win.localStorage.getItem('codeman-chat-changes-open')).toBe('1');
+  });
+});
+
+const listRows = (view: Record<string, any>) => [...view.changesList.querySelectorAll('.chat-changes-row--list')];
+const blocks = (app: Record<string, any>) => app._chatView.thread.querySelectorAll('.chat-changes');
+const syncReads = (apiJson: { mock: { calls: unknown[][] } }) =>
+  apiJson.mock.calls.filter(([p]) => String(p).includes('/edits?sync=1')).length;
+
+describe('showing a session again', () => {
+  it('draws the lines back from what it has, then reads what changed meanwhile', async () => {
+    const { app, apiJson, ctl } = load();
+    await showChat(app);
+    expect(blocks(app)).toHaveLength(2);
+    const reads = syncReads(apiJson);
+    app.setChatViewMode('s1', 'terminal');
+    expect(blocks(app)).toHaveLength(0);
+    expect(app._chatView.changesBtn.hidden).toBe(true);
+    ctl.add(entry('e9', '10:10:10', 'src/new.ts'));
+    app.setChatViewMode('s1', 'chat');
+    // At once, from the list the view already had.
+    expect(blocks(app)).toHaveLength(2);
+    await settle();
+    expect(syncReads(apiJson)).toBe(reads + 1);
+    expect(blocks(app)).toHaveLength(3);
+    expect(app._chatView.thread.querySelector('.rv-msg-assistant[data-turn="3"] > .chat-changes')).not.toBeNull();
+  });
+
+  it('reads again when the view is shown while a read from before the hide is still running', async () => {
+    const { app, apiJson, ctl } = load();
+    let release!: () => void;
+    ctl.holdEdits = new Promise<void>((r) => (release = r));
+    await showChat(app);
+    app.setChatViewMode('s1', 'terminal');
+    app.setChatViewMode('s1', 'chat');
+    release();
+    await settle();
+    expect(syncReads(apiJson)).toBe(2);
+  });
+
+  it('hides the button, the panel and the lines with the terminal and with a hidden chat view', async () => {
+    const { app } = load();
+    await showChat(app);
+    const view = app._chatView;
+    view.changesBtn.click();
+    expect(view.changesPanel.hidden).toBe(false);
+    app.setChatViewMode('s1', 'terminal');
+    expect(view.changesBtn.hidden).toBe(true);
+    expect(view.changesPanel.hidden).toBe(true);
+    expect(blocks(app)).toHaveLength(0);
+    app.setChatViewMode('s1', 'chat');
+    await settle();
+    expect(view.changesPanel.hidden).toBe(false);
+    app._chatViewHide();
+    expect(view.changesBtn.hidden).toBe(true);
+    expect(view.changesPanel.hidden).toBe(true);
+    expect(blocks(app)).toHaveLength(0);
+  });
+
+  it('does not rebuild the open panel or read git again on a plain update', async () => {
+    const { app, apiJson } = load();
+    await showChat(app);
+    const view = app._chatView;
+    view.changesBtn.click();
+    view.changesTabGit.click();
+    await settle();
+    const git = () => apiJson.mock.calls.filter(([p]) => /git-(status|diff)/.test(String(p))).length;
+    const before = git();
+    const row = listRows(view)[0];
+    app._chatViewSync();
+    app._chatViewSync();
+    await settle();
+    expect(git()).toBe(before);
+    expect(listRows(view)[0]).toBe(row);
+  });
+});
+
+describe('the diffs of the panel', () => {
+  it('draws a diff that was still loading when the panel redrew', async () => {
+    const { app, ctl } = load();
+    let release!: () => void;
+    ctl.holdDiff = new Promise<void>((r) => (release = r));
+    await showChat(app);
+    const view = app._chatView;
+    view.changesBtn.click();
+    // Another file and back: the first file's card is drawn again while its read is pending.
+    listRows(view)[1].click();
+    listRows(view)[0].click();
+    release();
+    await settle();
+    expect(view.changesDiff.querySelector('.chat-changes-line')).not.toBeNull();
+    expect(view.changesDiff.textContent).not.toContain('No text changes');
+  });
+
+  it('reads a diff only when its card comes into view', async () => {
+    const { win, app, apiJson } = load({
+      entries: [
+        entry('m3', '10:01:30', 'src/m.ts'),
+        entry('m2', '10:01:20', 'src/m.ts'),
+        entry('m1', '10:01:10', 'src/m.ts'),
+      ],
+    });
+    const seen: Array<{ cb: (r: unknown[]) => void; targets: Element[] }> = [];
+    (win as any).IntersectionObserver = class {
+      rec = { cb: (_r: unknown[]) => {}, targets: [] as Element[] };
+      constructor(cb: (r: unknown[]) => void) {
+        this.rec.cb = cb;
+        seen.push(this.rec);
+      }
+      observe(el: Element) {
+        this.rec.targets.push(el);
+      }
+      unobserve() {}
+      disconnect() {}
+    };
+    await showChat(app);
+    app._chatView.changesBtn.click();
+    await settle();
+    const diffReads = () => apiJson.mock.calls.filter(([p]) => /\/edits\/m\d/.test(String(p))).length;
+    expect(diffReads()).toBe(0);
+    const watcher = seen.find((w) => w.targets.length === 3)!;
+    watcher.cb([{ target: watcher.targets[0], isIntersecting: true }]);
+    await settle();
+    expect(diffReads()).toBe(1);
+  });
+
+  it('says a diff could not be loaded, and asks again when the file is opened again', async () => {
+    const { app, apiJson, ctl } = load();
+    ctl.diffFail = true;
+    await showChat(app);
+    const view = app._chatView;
+    view.changesBtn.click();
+    await settle();
+    expect(view.changesDiff.textContent).toContain('Could not load this diff');
+    ctl.diffFail = false;
+    listRows(view)[1].click();
+    listRows(view)[0].click();
+    await settle();
+    expect(apiJson.mock.calls.filter(([p]) => String(p).endsWith('/edits/e5'))).toHaveLength(2);
+    expect(view.changesDiff.querySelector('.chat-changes-line')).not.toBeNull();
+  });
+
+  it('folds a long diff to 30 rows, unfolds on request, and remembers it', async () => {
+    const { app, ctl } = load();
+    ctl.diff = `@@ -1,50 +1,50 @@\n${Array.from({ length: 50 }, (_, i) => ` line ${i}`).join('\n')}`;
+    await showChat(app);
+    const view = app._chatView;
+    view.changesBtn.click();
+    await settle();
+    const lines = () => view.changesDiff.querySelectorAll('.chat-changes-line').length;
+    expect(lines()).toBe(30);
+    const more = view.changesDiff.querySelector('.chat-changes-more') as HTMLButtonElement;
+    expect(more.textContent).toBe('Show all 51 lines');
+    more.click();
+    expect(lines()).toBe(51);
+    // Another file and back: the card is drawn again, and stays unfolded.
+    listRows(view)[1].click();
+    await settle();
+    listRows(view)[0].click();
+    await settle();
+    expect(lines()).toBe(51);
+  });
+
+  it('keeps keyboard focus on the same control when the panel redraws', async () => {
+    const { app } = load();
+    await showChat(app);
+    const view = app._chatView;
+    view.changesBtn.click();
+    const second = listRows(view)[1] as HTMLButtonElement;
+    second.focus();
+    second.click();
+    const active = view.root.ownerDocument.activeElement as HTMLElement;
+    expect(active).not.toBe(second);
+    expect(active.isConnected).toBe(true);
+    expect(active.dataset.focusKey).toBe(second.dataset.focusKey);
+  });
+
+  it('builds no diff again when a redraw shows the same diff, on either tab', async () => {
+    const { app } = load();
+    await showChat(app);
+    const view = app._chatView;
+    view.changesBtn.click();
+    await settle();
+    const fillDiff = vi.spyOn(app, '_chatChangesFillDiff');
+    const fillEdits = vi.spyOn(app, '_chatChangesFillEdits');
+    const lines = view.changesDiff.querySelector('.chat-changes-lines');
+    app._chatChangesRenderPanel();
+    app._chatChangesRenderPanel();
+    expect(fillDiff).not.toHaveBeenCalled();
+    expect(fillEdits).not.toHaveBeenCalled();
+    expect(view.changesDiff.querySelector('.chat-changes-lines')).toBe(lines);
+
+    view.changesTabGit.click();
+    await settle();
+    fillDiff.mockClear();
+    app._chatChangesRenderPanel();
+    app._chatChangesRenderPanel();
+    expect(fillDiff).not.toHaveBeenCalled();
+  });
+
+  it('watches the scroll container its card sits in, in the thread and in the panel', async () => {
+    const { win, app } = load({ entries: [entry('m2', '10:01:20', 'src/m.ts'), entry('m1', '10:01:10', 'src/m.ts')] });
+    const roots: unknown[] = [];
+    (win as any).IntersectionObserver = class {
+      constructor(_cb: unknown, opts: { root: unknown }) {
+        roots.push(opts.root);
+      }
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    };
+    await showChat(app);
+    const view = app._chatView;
+    view.changesBtn.click();
+    await settle();
+    expect(roots).toEqual([view.changesDiff]);
+    const block = view.thread.querySelector('.rv-msg-assistant[data-turn="1"] > .chat-changes') as HTMLElement;
+    (block.querySelector('.chat-changes-toggle') as HTMLButtonElement).click();
+    (block.querySelector('.chat-changes-row') as HTMLButtonElement).click();
+    expect(roots).toEqual([view.changesDiff, view.scroller]);
+  });
+});
+
+describe('the Changes panel reading the edits', () => {
+  it('says so when the first read fails', async () => {
+    const { app, ctl } = load();
+    ctl.editsFail = true;
+    await showChat(app);
+    app._chatView.changesBtn.click();
+    expect(app._chatView.changesBody.querySelector('.chat-changes-note')!.textContent).toBe('Could not read the edits');
+  });
+
+  it('keeps the earlier list when a later read fails', async () => {
+    const { app, ctl } = load();
+    await showChat(app);
+    const view = app._chatView;
+    view.changesBtn.click();
+    expect(listRows(view)).toHaveLength(3);
+    ctl.editsFail = true;
+    await app._chatChangesRefresh();
+    expect(listRows(view)).toHaveLength(3);
+    expect(view.changesBody.textContent).not.toContain('Could not read the edits');
+  });
+
+  it('names why the transcript could not be read and still lists the saved entries', async () => {
+    const { app, ctl } = load({ entries: [ENTRIES[0]] });
+    ctl.listState = 'unavailable';
+    ctl.listReason = 'EACCES';
+    await showChat(app);
+    const view = app._chatView;
+    view.changesBtn.click();
+    const notes = [...view.changesBody.querySelectorAll('.chat-changes-note')].map((n) => n.textContent);
+    expect(notes).toContain('Showing saved entries only: EACCES');
+    expect(listRows(view)).toHaveLength(1);
+  });
+
+  it('reads the edits again when a turn ends', async () => {
+    vi.useFakeTimers();
+    try {
+      const { app, apiJson } = load();
+      app.activeSessionId = 's1';
+      app.setChatViewMode('s1', 'chat');
+      app.onChatViewActiveSession('s1');
+      await vi.runAllTimersAsync();
+      const before = syncReads(apiJson);
+      app.onChatViewTurnEvent('s1', true, false);
+      await vi.runAllTimersAsync();
+      expect(syncReads(apiJson)).toBe(before + 1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('adds no "saved entries only" note when the transcript simply does not exist yet', async () => {
+    const { app, ctl } = load({ entries: [ENTRIES[0]] });
+    ctl.listState = 'unavailable';
+    ctl.listReason = 'no-transcript';
+    await showChat(app);
+    const view = app._chatView;
+    view.changesBtn.click();
+    expect(view.changesBody.textContent).not.toContain('Showing saved entries only');
+    expect(listRows(view)).toHaveLength(1);
+  });
+
+  it('closes on Escape, remembers it, returns focus to the button and hides the key from the page', async () => {
+    const { win, app } = load();
+    await showChat(app);
+    const view = app._chatView;
+    view.changesBtn.click();
+    const seen = vi.fn();
+    win.document.addEventListener('keydown', seen);
+    const inside = view.changesTabGit as HTMLElement;
+    inside.dispatchEvent(new win.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    expect(view.changesPanel.hidden).toBe(true);
+    expect(win.localStorage.getItem('codeman-chat-changes-open')).toBe('0');
+    expect(win.document.activeElement).toBe(view.changesBtn);
+    expect(seen).not.toHaveBeenCalled();
+  });
+
+  it('reads the open Uncommitted tab again when a tool ends, from the cache, and fresh when a turn ends', async () => {
+    vi.useFakeTimers();
+    try {
+      const { app, apiJson } = load();
+      app.activeSessionId = 's1';
+      app.setChatViewMode('s1', 'chat');
+      app.onChatViewActiveSession('s1');
+      await vi.runAllTimersAsync();
+      app._chatView.changesBtn.click();
+      app._chatView.changesTabGit.click();
+      await vi.runAllTimersAsync();
+      const statusReads = () =>
+        apiJson.mock.calls.filter(([p]) => String(p).includes('/git-status')).map(([p]) => String(p));
+      const freshOf = (p: string) => new URLSearchParams(p.split('?')[1]).get('fresh');
+      // Opening the tab is a read the reader asked for.
+      expect(freshOf(statusReads()[statusReads().length - 1])).toBe('1');
+      const before = statusReads().length;
+      app._onChatViewToolEnd({ sessionId: 's1', toolName: 'Edit' });
+      await vi.runAllTimersAsync();
+      expect(statusReads()).toHaveLength(before + 1);
+      expect(freshOf(statusReads()[before])).toBeNull();
+      app.onChatViewTurnEvent('s1', true, false);
+      await vi.runAllTimersAsync();
+      const all = statusReads();
+      expect(all).toHaveLength(before + 2);
+      expect(freshOf(all[all.length - 1])).toBe('1');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+describe('the Uncommitted tab', () => {
+  const git = (over: Record<string, unknown> = {}, files?: unknown[]) => ({
+    state: 'ok',
+    repos: [
+      {
+        name: 'proj',
+        path: '.',
+        status: {
+          state: 'ok',
+          repoRoot: GIT_ROOT,
+          files: files ?? [{ path: 'src/a.ts', index: 'M', worktree: '.', kind: 'staged' }],
+          ...over,
+        },
+      },
+    ],
+  });
+  const open = async (app: Record<string, any>) => {
+    await showChat(app);
+    // The panel opens on the tab it was left on: one git-status read, from the opening.
+    app._chatChanges.tab = 'git';
+    app._chatView.changesBtn.click();
+    await settle();
+    return app._chatView;
+  };
+
+  it('labels a diff by what it compares, per row kind', async () => {
+    const files = [
+      { path: 'a.ts', index: 'M', worktree: '.', kind: 'staged' },
+      { path: 'a.ts', index: 'M', worktree: 'M', kind: 'unstaged' },
+    ];
+    const { app } = load({ git: git({}, files) });
+    const view = await open(app);
+    const label = () => view.changesDiff.querySelector('.chat-changes-card-label').textContent;
+    expect(label()).toBe('Staged: the index against the last commit');
+    listRows(view)[1].click();
+    await settle();
+    expect(label()).toBe('Not staged: the working tree against the staged version');
+  });
+
+  it('says when git cut the file list or the repository list short', async () => {
+    const { app } = load({ git: { ...git({ filesTruncated: true }), reposTruncated: true, repoLimit: 12 } });
+    const view = await open(app);
+    const notes = [...view.changesList.querySelectorAll('.chat-changes-note')].map((n) => n.textContent);
+    expect(notes).toEqual([
+      'Showing only the first 1 changed files of a repository. The Git panel counts them all.',
+      'Showing the first 12 repositories under this folder. Raise “Git status: max repositories” in Settings → Bottom bar to see more.',
+    ]);
+  });
+
+  it('shows on its tab how many files are not committed, read while the panel is on either tab', async () => {
+    const two = {
+      state: 'ok',
+      repos: [
+        { name: 'a', path: 'a', status: { ...git().repos[0].status, counts: { uncommitted: 2 } } },
+        { name: 'b', path: 'b', status: { ...git().repos[0].status, counts: { uncommitted: 3 } } },
+        { name: 'c', path: 'c', status: { state: 'error', counts: { uncommitted: 9 } } },
+      ],
+    };
+    const { app, apiJson, ctl } = load({ git: two });
+    await showChat(app);
+    const view = app._chatView;
+    view.changesBtn.click();
+    await settle();
+    // The panel opened on Claude's edits, and git was still read for the number.
+    expect(view.changesTabAgent.getAttribute('aria-selected')).toBe('true');
+    expect(apiJson.mock.calls.some(([p]) => String(p).includes('/git-status'))).toBe(true);
+    const count = view.changesTabGitCount as HTMLElement;
+    expect(count.hidden).toBe(false);
+    expect(count.textContent).toBe('5');
+    expect(view.changesTabGit.title).toBe('5 files not committed');
+    // Nothing to commit, or no repository: no number.
+    ctl.git = git({ counts: { uncommitted: 0 } });
+    await app._chatChangesRefreshGit();
+    expect(count.hidden).toBe(true);
+    expect(view.changesTabGit.hasAttribute('title')).toBe(false);
+    ctl.git = git({ counts: { uncommitted: 1 } });
+    await app._chatChangesRefreshGit();
+    expect(count.textContent).toBe('1');
+    expect(view.changesTabGit.title).toBe('1 file not committed');
+    ctl.git = { state: 'not-a-repo', repos: [] };
+    await app._chatChangesRefreshGit();
+    expect(count.hidden).toBe(true);
+  });
+
+  it('keeps the diff pane and its place when a refresh reads the same diff', async () => {
+    const { app } = load();
+    const view = await open(app);
+    const diff = view.changesDiff as HTMLElement;
+    let top = 0;
+    Object.defineProperty(diff, 'scrollTop', { get: () => top, set: (v: number) => (top = v), configurable: true });
+    top = 250;
+    const lines = diff.querySelector('.chat-changes-lines');
+    await app._chatChangesRefreshGit();
+    // Right after the redraw, before the diff is read again: the old diff, not a "Loading…" note.
+    expect(diff.textContent).not.toContain('Loading…');
+    expect(top).toBe(250);
+    await settle();
+    expect(diff.querySelector('.chat-changes-lines')).toBe(lines);
+    expect(top).toBe(250);
+  });
+
+  it('reads git again after a read that was running when another one was asked for', async () => {
+    const { app, apiJson, ctl } = load();
+    const statusReads = () => apiJson.mock.calls.filter(([p]) => String(p).includes('/git-status')).length;
+    let release!: () => void;
+    ctl.holdGitStatus = new Promise<void>((r) => (release = r));
+    const view = await open(app);
+    const before = statusReads();
+    ctl.git = git({}, [{ path: 'src/late.ts', index: 'M', worktree: '.', kind: 'staged' }]);
+    void app._chatChangesRefreshGit();
+    void app._chatChangesRefreshGit();
+    expect(statusReads()).toBe(before);
+    ctl.holdGitStatus = null;
+    release();
+    await settle();
+    expect(statusReads()).toBe(before + 1);
+    expect(listRows(view).map((r) => r.querySelector('.chat-changes-path')!.textContent)).toEqual(['src/late.ts']);
+  });
+
+  it('reads git again fresh when any of the calls the queued read stands for asked for fresh', async () => {
+    const { app, apiJson, ctl } = load();
+    let release!: () => void;
+    ctl.holdGitStatus = new Promise<void>((r) => (release = r));
+    await open(app);
+    const statusReads = () =>
+      apiJson.mock.calls.filter(([p]) => String(p).includes('/git-status')).map(([p]) => String(p));
+    const before = statusReads().length;
+    void app._chatChangesRefreshGit({ fresh: false });
+    void app._chatChangesRefreshGit();
+    void app._chatChangesRefreshGit({ fresh: false });
+    ctl.holdGitStatus = null;
+    release();
+    await settle();
+    expect(statusReads()).toHaveLength(before + 1);
+    expect(new URLSearchParams(statusReads()[before].split('?')[1]).get('fresh')).toBe('1');
+  });
+
+  it('sends no extra git-status read when no second one was asked for', async () => {
+    const { app, apiJson, ctl } = load();
+    let release!: () => void;
+    ctl.holdGitStatus = new Promise<void>((r) => (release = r));
+    await open(app);
+    const statusReads = () => apiJson.mock.calls.filter(([p]) => String(p).includes('/git-status')).length;
+    const before = statusReads();
+    release();
+    await settle();
+    expect(statusReads()).toBe(before);
+  });
+
+  it('does not mark a row failed for a diff read that began before a git-status refresh', async () => {
+    const { app, ctl } = load();
+    let release!: () => void;
+    ctl.holdGitDiff = new Promise<void>((r) => (release = r));
+    ctl.gitDiffFail = true;
+    const view = await open(app);
+    // The next diff read answers at once and succeeds.
+    ctl.holdGitDiff = null;
+    ctl.gitDiffFail = false;
+    await app._chatChangesRefreshGit();
+    await settle();
+    expect(view.changesDiff.querySelector('.chat-changes-line')).not.toBeNull();
+    release();
+    await settle();
+    expect(view.changesDiff.textContent).not.toContain('Could not load this diff');
+    expect(view.changesDiff.querySelector('.chat-changes-line')).not.toBeNull();
+  });
+
+  it('keeps the earlier diff drawn while two refreshes in a row leave its re-read pending', async () => {
+    const { app, ctl } = load();
+    const view = await open(app);
+    const diff = view.changesDiff as HTMLElement;
+    expect(diff.querySelector('.chat-changes-line')).not.toBeNull();
+    let release!: () => void;
+    ctl.holdGitDiff = new Promise<void>((r) => (release = r));
+    await app._chatChangesRefreshGit();
+    await app._chatChangesRefreshGit();
+    expect(diff.textContent).not.toContain('Loading…');
+    expect(diff.querySelector('.chat-changes-line')).not.toBeNull();
+    ctl.holdGitDiff = null;
+    release();
+    await settle();
+  });
+
+  const staged = { path: 'src/a.ts', index: 'M', worktree: '.', kind: 'staged' };
+  const unstaged = { path: 'src/a.ts', index: 'M', worktree: 'M', kind: 'unstaged' };
+
+  it('keys the selection by the row, so a staged and an unstaged row of one file do not share a diff', async () => {
+    const { app, ctl } = load({ git: git({}, [staged, unstaged]) });
+    let release!: () => void;
+    ctl.holdGitDiff = new Promise<void>((r) => (release = r));
+    const view = await open(app);
+    const diff = view.changesDiff as HTMLElement;
+    let top = 0;
+    Object.defineProperty(diff, 'scrollTop', { get: () => top, set: (v: number) => (top = v), configurable: true });
+    const label = () => diff.querySelector('.chat-changes-card-label')!.textContent;
+    expect(label()).toBe('Staged: the index against the last commit');
+    top = 250;
+    // The other row of the same file is chosen before either diff has answered.
+    listRows(view)[1].click();
+    expect(label()).toBe('Not staged: the working tree against the staged version');
+    expect(top).toBe(0);
+    release();
+    await settle();
+    expect(label()).toBe('Not staged: the working tree against the staged version');
+    expect(diff.querySelector('.chat-changes-line')).not.toBeNull();
+  });
+
+  it('says when a repository could not be read, and keeps the readable ones named by repository', async () => {
+    const broken = { name: 'b', path: 'b', status: { state: 'error' } };
+    const ok = {
+      name: 'a',
+      path: 'a',
+      status: {
+        state: 'ok',
+        repoRoot: GIT_ROOT,
+        files: [{ path: 'x.ts', index: '.', worktree: 'M', kind: 'unstaged' }],
+      },
+    };
+    const { app } = load({ git: { state: 'ok', repos: [ok, broken] } });
+    const view = await open(app);
+    expect(listRows(view)).toHaveLength(1);
+    expect(listRows(view)[0].querySelector('.chat-changes-path')!.textContent).toBe('a/x.ts');
+    const notes = [...view.changesList.querySelectorAll('.chat-changes-note')].map((n) => n.textContent);
+    expect(notes).toContain('Could not read git status of 1 repository.');
+
+    const only = load({ git: { state: 'ok', repos: [{ ...broken, path: '.' }] } });
+    const view2 = await open(only.app);
+    expect(view2.changesBody.textContent).toContain('Could not read git status of 1 repository.');
+    expect(view2.changesBody.textContent).not.toContain('Nothing uncommitted.');
+  });
+
+  it('says so when the folder is not a repository, git cannot be read, or nothing changed', async () => {
+    const notRepo = load({ git: { state: 'not-a-repo', repos: [] } });
+    expect((await open(notRepo.app)).changesBody.textContent).toContain('This folder is not in a git repository.');
+
+    const failing = load();
+    failing.ctl.gitStatusFail = true;
+    expect((await open(failing.app)).changesBody.textContent).toContain('Could not read git status');
+
+    const empty = load({ git: git({}, []) });
+    expect((await open(empty.app)).changesBody.textContent).toContain('Nothing uncommitted.');
+  });
+
+  it('draws a failed diff read as a note and asks again only on the next git-status read', async () => {
+    const { app, apiJson, ctl } = load();
+    ctl.gitDiffFail = true;
+    const view = await open(app);
+    const diffReads = () => apiJson.mock.calls.filter(([p]) => String(p).includes('/git-diff')).length;
+    expect(view.changesDiff.textContent).toContain('Could not load this diff');
+    expect(diffReads()).toBe(1);
+    app._chatChangesRenderPanel();
+    await settle();
+    expect(diffReads()).toBe(1);
+    await app._chatChangesRefreshGit();
+    await settle();
+    expect(diffReads()).toBe(2);
+    expect(view.changesDiff.textContent).toContain('Could not load this diff');
+  });
+
+  it('forgets the diffs of files that left the list', async () => {
+    const { app, ctl } = load();
+    const view = await open(app);
+    expect(view.changesDiff.querySelector('.chat-changes-line')).not.toBeNull();
+    ctl.git = git({}, [{ path: 'src/b.ts', index: 'M', worktree: '.', kind: 'staged' }]);
+    await app._chatChangesRefreshGit();
+    await settle();
+    const kept = [...app._chatChanges.gitDiffsPrev.keys()].map(String);
+    expect(kept.some((k) => k.includes('src/a.ts'))).toBe(false);
+  });
+});
+
+describe('dragging the Changes panel with the pointer', () => {
+  const press = (win: any, target: Element, type: string, init: Record<string, number>) => {
+    const ev = new win.MouseEvent(type, { bubbles: true, button: 0, ...init });
+    Object.defineProperty(ev, 'pointerId', { value: 1 });
+    target.dispatchEvent(ev);
+  };
+  const rect = (width: number, height: number) => ({ width, height, top: 0, left: 0, right: width, bottom: height });
+
+  it('widens the panel as its edge moves left, and keeps the width only on release', async () => {
+    const { win, app } = load();
+    await showChat(app);
+    const view = app._chatView;
+    const panel = view.changesPanel as HTMLElement;
+    view.root.getBoundingClientRect = () => rect(1400, 800);
+    let width = 440;
+    panel.getBoundingClientRect = () => rect(width, 800);
+    view.changesBtn.click();
+    press(win, view.changesResize, 'pointerdown', { clientX: 800 });
+    press(win, view.changesResize, 'pointermove', { clientX: 700 });
+    expect(panel.style.getPropertyValue('--chat-changes-width')).toBe('540px');
+    expect(win.localStorage.getItem('codeman-chat-changes-width')).toBeNull();
+    width = 540;
+    press(win, view.changesResize, 'pointerup', { clientX: 700 });
+    expect(win.localStorage.getItem('codeman-chat-changes-width')).toBe('540');
+    // After the release, moving changes nothing.
+    press(win, view.changesResize, 'pointermove', { clientX: 600 });
+    expect(panel.style.getPropertyValue('--chat-changes-width')).toBe('540px');
+  });
+
+  it('gives the list more height as the line moves down, and keeps the share only on release', async () => {
+    const { win, app } = load();
+    await showChat(app);
+    const view = app._chatView;
+    view.changesBtn.click();
+    view.changesBody.getBoundingClientRect = () => rect(400, 709);
+    view.changesSplit.getBoundingClientRect = () => rect(400, 9);
+    let list = 280;
+    view.changesList.getBoundingClientRect = () => rect(400, list);
+    const share = () => view.changesBody.style.getPropertyValue('--chat-changes-list-share');
+    press(win, view.changesSplit, 'pointerdown', { clientY: 300 });
+    press(win, view.changesSplit, 'pointermove', { clientY: 340 });
+    expect(share()).toBe(`${((320 / 709) * 100).toFixed(2)}%`);
+    expect(win.localStorage.getItem('codeman-chat-changes-split')).toBeNull();
+    list = 320;
+    press(win, view.changesSplit, 'pointerup', { clientY: 340 });
+    expect(win.localStorage.getItem('codeman-chat-changes-split')).toBe((320 / 709).toFixed(4));
   });
 });

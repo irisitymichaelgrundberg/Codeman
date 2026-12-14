@@ -4109,6 +4109,26 @@ describe('chat view wiring', () => {
     expect(html).toContain('id="appSettingsShowChatViewSwitch"');
   });
 
+  it('keeps chatViewChanges per device, out of the server PUT, and off unless true', () => {
+    const settings = read('settings-ui.js');
+    expect(settings).toMatch(/'showChatViewSwitch', 'chatViewChanges',/);
+    expect(settings).toContain('chatViewChanges: _cvc,');
+    expect(settings).toContain(
+      "document.getElementById('appSettingsChatViewChanges').checked = settings.chatViewChanges === true;"
+    );
+    const schemas = readFileSync(resolve(import.meta.dirname, '../src/web/schemas.ts'), 'utf8');
+    expect(schemas).not.toContain('chatViewChanges');
+    expect(read('index.html')).toContain('id="appSettingsChatViewChanges"');
+  });
+
+  it('names the changed-files checkbox through aria-labelledby', () => {
+    const html = read('index.html');
+    const input = html.match(/<input[^>]*id="appSettingsChatViewChanges"[^>]*>/)![0];
+    const labelId = input.match(/aria-labelledby="([^"]+)"/)![1];
+    const label = html.match(new RegExp(`id="${labelId}"[^>]*>([^<]*)<`))!;
+    expect(label[1]).toBe('Show changed files in Chat view');
+  });
+
   it("lets Escape in the message box close only the / menu, ahead of the global handler's closes", () => {
     const app = read('app.js');
     const escape = app.slice(app.indexOf("if (e.key === 'Escape') {"), app.indexOf('this.closeAllPanels();'));
