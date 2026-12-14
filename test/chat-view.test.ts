@@ -2949,7 +2949,7 @@ describe('chat view module', () => {
     expect(line.textContent).toBe('ctx: 5%');
     expect(line.querySelector('.sl-green')!.textContent).toBe('ctx: 5%');
     // Below the message box, as in the CLI.
-    expect(a._chatView.root.lastElementChild).toBe(line);
+    expect(a._chatView.root.querySelector('.chat-view-main')!.lastElementChild).toBe(line);
 
     a._onChatViewStatusLine({ sessionId: 's1', text: '<b>not html</b>' });
     expect(line.textContent).toBe('<b>not html</b>');

@@ -404,7 +404,11 @@ Object.assign(CodemanApp.prototype, {
     statusline.className = 'chat-view-statusline';
     statusline.setAttribute('data-i18n-skip', '');
     statusline.hidden = true;
-    root.append(scroller, draft, question, dialog, composer, statusline);
+    // The conversation's column. The Changes panel (chat-view-changes.js) goes beside it.
+    const main = document.createElement('div');
+    main.className = 'chat-view-main';
+    main.append(scroller, draft, question, dialog, composer, statusline);
+    root.append(main);
     wrap.append(root, toggle);
 
     input.addEventListener('keydown', (ev) => {
@@ -798,6 +802,7 @@ Object.assign(CodemanApp.prototype, {
         clearInterval(view.statusTimer);
         view.statusTimer = null;
       }
+      this._chatChangesSync?.(null);
       if (wasShowing && focus && eligible) this.terminal?.focus?.();
       return;
     }
@@ -833,6 +838,8 @@ Object.assign(CodemanApp.prototype, {
     this._chatViewRenderStatusLine();
     this._chatViewRenderStatus();
     this._chatViewSyncComposer();
+    // The changed files under each reply and the Changes panel (chat-view-changes.js).
+    this._chatChangesSync?.(id);
     if (previousId !== id || !wasShowing) {
       this._chatViewReload({ immediate: true });
       // A draft can sit in a session that never ended a turn, the only time the server reads the
@@ -858,6 +865,7 @@ Object.assign(CodemanApp.prototype, {
     this._chatViewSlashClose();
     this._chatView.root.hidden = true;
     this._chatView.toggle.hidden = true;
+    this._chatChangesSync?.(null);
     document.querySelector('.terminal-wrap')?.classList.remove('chat-view-active');
     document.body.classList.remove('chat-view-showing');
   },
@@ -879,6 +887,7 @@ Object.assign(CodemanApp.prototype, {
     this._chatViewIdleSeen?.delete(sessionId);
     this._chatViewKeepAliveTurns?.delete(sessionId);
     this._chatViewSlashCache?.delete(sessionId);
+    this._chatChangesForget?.(sessionId);
     if (this._chatView) this._chatView.pending = this._chatView.pending.filter((p) => p.sessionId !== sessionId);
     if (this._chatView?.sessionId === sessionId) {
       this._chatView.sessionId = null;
@@ -917,6 +926,8 @@ Object.assign(CodemanApp.prototype, {
     if (!data?.sessionId) return;
     this._chatViewTools?.delete(data.sessionId);
     if (data.sessionId === this._chatView?.sessionId) this._chatViewRenderStatus();
+    // A tool that can change files ended: the changed files under the replies may grow.
+    this._chatChangesOnToolEnd?.(data);
   },
 
   /**
@@ -954,6 +965,7 @@ Object.assign(CodemanApp.prototype, {
     this._chatViewRenderStatus();
     this._chatViewSyncComposer();
     this._chatViewReload();
+    if (idle) this._chatChangesOnIdle?.(sessionId);
   },
 
   /** SSE `session:statusLine`: the session's statusline text changed. */
@@ -1647,7 +1659,10 @@ Object.assign(CodemanApp.prototype, {
         typeof msg.turn === 'number' &&
         previous.turn === msg.turn;
       const adopted = msg.role === 'user' ? this._chatViewAdoptPending(messages, i, continuation) : null;
-      fragment.appendChild(adopted || this._chatViewBuildMessage(msg, agentLabel, continuation));
+      const node = adopted || this._chatViewBuildMessage(msg, agentLabel, continuation);
+      // Which turn a message belongs to, for the changed files under its replies (chat-view-changes.js).
+      if (typeof msg.turn === 'number') node.dataset.turn = String(msg.turn);
+      fragment.appendChild(node);
     }
     // Pending prompts stay below the conversation: new messages go in above the first of them.
     const firstPending = this._chatViewPendingEls(view.sessionId).find((el) => el.parentNode === view.thread);
@@ -1655,6 +1670,7 @@ Object.assign(CodemanApp.prototype, {
     view.keys = keys;
     this._chatViewSettlePending();
     this._bindResponseViewerInteractions?.(view.thread);
+    this._chatChangesDecorate?.();
     if (firstDraw || atBottom) this._chatViewPin(view);
   },
 

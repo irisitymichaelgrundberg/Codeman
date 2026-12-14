@@ -1,0 +1,344 @@
+/**
+ * @fileoverview Changed files in the chat view (chat-view-changes.js).
+ *
+ * What is pinned, and why:
+ * - The pure helpers (`CodemanChatChanges`): an edit belongs to the latest turn that started at
+ *   or before it, one from before the first turn on screen belongs to none, images are left out,
+ *   files add up their edits, and diff rows carry the line numbers their hunk headers give.
+ * - Under each reply of Claude's whose turn changed files, one "Changed N files" line; it opens
+ *   the files, and a file opens its diff, read once from the Edit history route.
+ * - Paths and diffs are untrusted text and are drawn as text.
+ * - The per-device setting is off unless it is `true`, and a Docker session never gets it: no
+ *   button, no lines, no request.
+ * - The Changes panel lists Claude's edits newest first, filters subagent edits on request, and
+ *   its Uncommitted tab reads the Git panel's routes with the repository, path and kind git gave.
+ *
+ * The real constants.js, chat-view.js and chat-view-changes.js run inside a JSDOM window.
+ *
+ * Port: N/A.
+ */
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { JSDOM } from 'jsdom';
+import { describe, expect, it, vi } from 'vitest';
+
+const read = (f: string) => readFileSync(resolve(import.meta.dirname, '../src/web/public', f), 'utf8');
+
+type Entry = {
+  id: string;
+  ts: number;
+  path: string;
+  relPath: string;
+  kind: 'code' | 'image';
+  tool: string;
+  created: boolean;
+  added: number;
+  removed: number;
+  truncated: boolean;
+  agentId?: string;
+};
+
+type Helpers = {
+  turnStarts(messages: unknown[]): Array<{ turn: number; ts: number }>;
+  byTurn(entries: Entry[], starts: Array<{ turn: number; ts: number }>): Map<number, Entry[]>;
+  files(
+    entries: Entry[],
+    newestFirst?: boolean
+  ): Array<{ path: string; added: number; removed: number; created: boolean; agentIds: string[]; entries: Entry[] }>;
+  diffRows(text: string): Array<{ kind: string; o: string; n: string; text: string }>;
+};
+
+const at = (hms: string) => Date.parse(`2026-12-14T${hms}Z`);
+const iso = (hms: string) => `2026-12-14T${hms}Z`;
+
+const entry = (id: string, hms: string, path: string, more: Partial<Entry> = {}): Entry => ({
+  id,
+  ts: at(hms),
+  path: `/work/${path}`,
+  relPath: path,
+  kind: 'code',
+  tool: 'Edit',
+  created: false,
+  added: 1,
+  removed: 1,
+  truncated: false,
+  ...more,
+});
+
+const MESSAGES = [
+  { role: 'user', text: 'one', turn: 1, timestamp: iso('10:00:00') },
+  { role: 'assistant', text: 'did one', turn: 1, timestamp: iso('10:00:40') },
+  { role: 'user', text: 'two', turn: 2, timestamp: iso('10:05:00') },
+  { role: 'assistant', text: 'did two', turn: 2, timestamp: iso('10:06:00') },
+  { role: 'user', text: 'three', turn: 3, timestamp: iso('10:10:00') },
+  { role: 'assistant', text: 'nothing to do', turn: 3, timestamp: iso('10:10:20') },
+];
+
+const ENTRIES: Entry[] = [
+  entry('e0', '09:59:00', 'src/old.ts'),
+  entry('e1', '10:00:10', 'src/a.ts', { added: 2, removed: 1 }),
+  entry('e2', '10:00:20', 'src/<b>x</b>.ts', { added: 3, removed: 0 }),
+  entry('e3', '10:05:30', 'src/a.ts', { added: 1, removed: 4 }),
+  entry('e4', '10:05:40', 'out/plot.png', { kind: 'image' }),
+  entry('e5', '10:05:50', 'docs/d.md', { agentId: 'ag1', created: true, tool: 'Write', added: 5, removed: 0 }),
+];
+
+const DIFF = '@@ -10,3 +10,3 @@\n keep\n-old <i>line</i>\n+new line\n keep2';
+
+const GIT = {
+  state: 'ok',
+  repos: [
+    {
+      name: 'work',
+      path: '.',
+      status: {
+        state: 'ok',
+        repoRoot: '/work',
+        files: [
+          { path: 'src/a.ts', index: '.', worktree: 'M', kind: 'unstaged' },
+          { path: '.changeset/x.md', index: '?', worktree: '?', kind: 'untracked' },
+        ],
+      },
+    },
+  ],
+};
+
+function load(opts: { settings?: Record<string, unknown> } = {}) {
+  const dom = new JSDOM(
+    `<!doctype html><body><input type="file" id="attachFileInput" accept="image/*">
+     <div class="terminal-wrap"><div id="terminalContainer"></div><textarea id="cjkInput"></textarea></div></body>`,
+    { runScripts: 'outside-only', pretendToBeVisual: true, url: 'http://localhost/' }
+  );
+  const win = dom.window as unknown as Window & { eval: (s: string) => unknown; [k: string]: unknown };
+  win.__codemanChatViewModes = ['claude'];
+  win.eval('class CodemanApp {}; window.CodemanApp = CodemanApp;');
+  win.eval(read('constants.js'));
+  win.eval(read('chat-view.js'));
+  win.eval(read('chat-view-changes.js'));
+  const proto = (win.CodemanApp as { prototype: object }).prototype;
+  const settings = opts.settings ?? { chatViewChanges: true };
+  const apiJson = vi.fn(async (path: string) => {
+    if (path.includes('/last-response')) return { messages: MESSAGES };
+    if (path.endsWith('/composer-read')) return { read: true };
+    if (path.includes('/edits?sync=1'))
+      return {
+        state: 'ok',
+        backfillTruncated: false,
+        agents: { ag1: { description: 'Update docs', agentType: 'general' } },
+        entries: ENTRIES,
+      };
+    if (path.includes('/edits/')) return { diff: DIFF, truncated: false };
+    if (path.includes('/git-status')) return GIT;
+    if (path.includes('/git-diff')) return { diff: DIFF, truncated: false, binary: false };
+    return null;
+  });
+  // The app's own methods the two modules call, reduced to what these tests need.
+  const app = Object.assign(Object.create(proto), {
+    activeSessionId: 's1',
+    sessions: new Map<string, Record<string, unknown>>([
+      ['s1', { id: 's1', mode: 'claude', status: 'idle' }],
+      ['s5', { id: 's5', mode: 'claude', status: 'idle', docker: { caseName: 'box' } }],
+    ]),
+    pendingHooks: new Map<string, Set<string>>(),
+    loadAppSettingsFromStorage: () => settings,
+    _getResponseViewerAgentLabel: () => 'Claude',
+    _buildResponseViewerMessage: (text: string, role: string) => {
+      const div = win.document.createElement('div');
+      div.className = `rv-message rv-msg-${role}`;
+      const body = win.document.createElement('div');
+      body.className = 'rv-text';
+      body.textContent = text;
+      div.appendChild(body);
+      return div;
+    },
+    _bindResponseViewerInteractions: () => {},
+    _api: vi.fn(async () => ({ ok: true, status: 200, json: async () => ({ success: true }) })),
+    _apiJson: apiJson,
+    gitStatusLimits: () => ({ maxRepos: '12' }),
+    openFilePreview: vi.fn(),
+    showToast: vi.fn(),
+    terminal: { focus: vi.fn() },
+  }) as Record<string, any>;
+  const helpers = (win as unknown as { CodemanChatChanges: Helpers }).CodemanChatChanges;
+  return { win, app, apiJson, helpers };
+}
+
+const settle = async () => {
+  for (let i = 0; i < 8; i++) await new Promise((r) => setTimeout(r, 0));
+};
+
+async function showChat(app: Record<string, any>, id = 's1') {
+  app.activeSessionId = id;
+  app.setChatViewMode(id, 'chat');
+  app.onChatViewActiveSession(id);
+  await settle();
+}
+
+describe('CodemanChatChanges helpers', () => {
+  it('puts each edit in the latest turn that started at or before it', () => {
+    const { helpers } = load();
+    const starts = helpers.turnStarts(MESSAGES);
+    expect(starts.map((s) => s.turn)).toEqual([1, 2, 3]);
+    const byTurn = helpers.byTurn(ENTRIES, starts);
+    expect(byTurn.get(1)!.map((e) => e.id)).toEqual(['e1', 'e2']);
+    // The image is no code edit, and e0 came before the first turn on screen (before a /clear).
+    expect(byTurn.get(2)!.map((e) => e.id)).toEqual(['e3', 'e5']);
+    expect(byTurn.has(3)).toBe(false);
+  });
+
+  it('adds up the edits of one file, and orders the files by their last edit on request', () => {
+    const { helpers } = load();
+    const files = helpers.files(ENTRIES.slice(1));
+    expect(files.map((f) => f.path)).toEqual(['/work/src/a.ts', '/work/src/<b>x</b>.ts', '/work/docs/d.md']);
+    expect(files[0]).toMatchObject({ added: 3, removed: 5 });
+    expect(files[0].entries.map((e) => e.id)).toEqual(['e1', 'e3']);
+    expect(files[2]).toMatchObject({ created: true, agentIds: ['ag1'] });
+    expect(helpers.files(ENTRIES.slice(1), true).map((f) => f.path)[0]).toBe('/work/docs/d.md');
+  });
+
+  it("numbers diff rows from the hunk headers and drops git's file header", () => {
+    const { helpers } = load();
+    const rows = helpers.diffRows(
+      'diff --git a/x b/x\nindex 1..2 100644\n--- a/x\n+++ b/x\n@@ -3,2 +3,3 @@\n same\n-gone\n+new\n+newer\n\\ No newline at end of file\n'
+    );
+    expect(rows.map((r) => [r.kind, r.o, r.n, r.text])).toEqual([
+      ['hunk', '', '', '@@ -3,2 +3,3 @@'],
+      ['ctx', '3', '3', 'same'],
+      ['del', '4', '', 'gone'],
+      ['add', '', '4', 'new'],
+      ['add', '', '5', 'newer'],
+      ['meta', '', '', '\\ No newline at end of file'],
+    ]);
+    expect(helpers.diffRows('Binary files a/x and b/x differ')).toEqual([
+      { kind: 'meta', o: '', n: '', text: 'Binary files a/x and b/x differ' },
+    ]);
+  });
+});
+
+describe('changed files under the replies', () => {
+  it('puts one line under the last reply of each turn that changed files, and none elsewhere', async () => {
+    const { app } = load();
+    await showChat(app);
+    const thread = app._chatView.thread as HTMLElement;
+    const blocks = thread.querySelectorAll('.chat-changes');
+    expect(blocks).toHaveLength(2);
+    const one = thread.querySelector('.rv-msg-assistant[data-turn="1"] > .chat-changes')!;
+    expect(one.querySelector('.chat-changes-summary')!.textContent).toBe('Changed 2 files');
+    expect(one.querySelector('.chat-changes-add')!.textContent).toBe('+5');
+    expect(one.querySelector('.chat-changes-del')!.textContent).toBe('−1');
+    expect(thread.querySelector('.rv-msg-assistant[data-turn="3"] .chat-changes')).toBeNull();
+    // The i18n observer must not rewrite paths and diffs.
+    expect(one.hasAttribute('data-i18n-skip')).toBe(true);
+  });
+
+  it('opens the files, then a diff read once from the edit history route, all as text', async () => {
+    const { app, apiJson } = load();
+    await showChat(app);
+    const block = app._chatView.thread.querySelector('.rv-msg-assistant[data-turn="1"] > .chat-changes') as HTMLElement;
+    const files = block.querySelector('.chat-changes-files') as HTMLElement;
+    expect(files.hidden).toBe(true);
+    (block.querySelector('.chat-changes-toggle') as HTMLButtonElement).click();
+    expect(files.hidden).toBe(false);
+    const rows = files.querySelectorAll('.chat-changes-row');
+    expect(rows).toHaveLength(2);
+    // An untrusted path stays text.
+    expect(rows[1].querySelector('.chat-changes-path')!.textContent).toBe('src/<b>x</b>.ts');
+    expect(rows[1].querySelector('b')).toBeNull();
+    (rows[0] as HTMLButtonElement).click();
+    await settle();
+    expect(apiJson).toHaveBeenCalledWith('/api/sessions/s1/edits/e1');
+    const lines = [...files.querySelectorAll('.chat-changes-line')].map((l) =>
+      [...l.children].map((c) => c.textContent)
+    );
+    expect(lines[2]).toEqual(['11', '', '−', 'old <i>line</i>']);
+    expect(files.querySelector('i')).toBeNull();
+    // Closed and opened again: the cached diff, no second request.
+    (rows[0] as HTMLButtonElement).click();
+    (rows[0] as HTMLButtonElement).click();
+    await settle();
+    expect(apiJson.mock.calls.filter(([p]) => p === '/api/sessions/s1/edits/e1')).toHaveLength(1);
+  });
+
+  it('stays off, with nothing requested, unless the device setting is true', async () => {
+    const { app, apiJson } = load({ settings: {} });
+    await showChat(app);
+    expect(app._chatView.changesBtn.hidden).toBe(true);
+    expect(app._chatView.thread.querySelector('.chat-changes')).toBeNull();
+    expect(apiJson.mock.calls.some(([p]) => String(p).includes('/edits'))).toBe(false);
+  });
+
+  it('stays off for a Docker session, which neither source reads', async () => {
+    const { app, apiJson } = load();
+    await showChat(app, 's5');
+    expect(app._chatView.changesBtn.hidden).toBe(true);
+    expect(apiJson.mock.calls.some(([p]) => String(p).includes('/edits'))).toBe(false);
+  });
+
+  it('reads again after a tool that can change files ends, and not after a read', async () => {
+    vi.useFakeTimers();
+    try {
+      const { app, apiJson } = load();
+      app.activeSessionId = 's1';
+      app.setChatViewMode('s1', 'chat');
+      app.onChatViewActiveSession('s1');
+      await vi.runAllTimersAsync();
+      const reads = () => apiJson.mock.calls.filter(([p]) => String(p).includes('/edits?sync=1')).length;
+      const before = reads();
+      app._onChatViewToolEnd({ sessionId: 's1', toolName: 'Read' });
+      await vi.runAllTimersAsync();
+      expect(reads()).toBe(before);
+      app._onChatViewToolEnd({ sessionId: 's1', toolName: 'Edit' });
+      app._onChatViewToolEnd({ sessionId: 's1', toolName: 'Write' });
+      await vi.runAllTimersAsync();
+      expect(reads()).toBe(before + 1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+describe('the Changes panel', () => {
+  it("lists Claude's edits newest first, and hides a subagent's edits on request", async () => {
+    const { app } = load();
+    await showChat(app);
+    const view = app._chatView;
+    expect(view.changesBtn.hidden).toBe(false);
+    expect(view.changesCount.textContent).toBe('4');
+    view.changesBtn.click();
+    expect(view.changesPanel.hidden).toBe(false);
+    const paths = () =>
+      [...view.changesBody.querySelectorAll('.chat-changes-list .chat-changes-path')].map((p) => p.textContent);
+    expect(paths()).toEqual(['docs/d.md', 'src/a.ts', 'src/<b>x</b>.ts', 'src/old.ts']);
+    const meta = view.changesBody.querySelector('.chat-changes-meta')!.textContent;
+    expect(meta).toBe('Turn 2 · 1 edit · new file · Agent: Update docs');
+    const box = view.changesBody.querySelector('.chat-changes-check input') as HTMLInputElement;
+    box.click();
+    expect(paths()).toEqual(['src/a.ts', 'src/<b>x</b>.ts', 'src/old.ts']);
+  });
+
+  it('opens on the first file of a turn from that turn\'s "Open in the Changes panel"', async () => {
+    const { app } = load();
+    await showChat(app);
+    const block = app._chatView.thread.querySelector('.rv-msg-assistant[data-turn="1"] > .chat-changes') as HTMLElement;
+    (block.querySelector('.chat-changes-link') as HTMLButtonElement).click();
+    expect(app._chatView.changesPanel.hidden).toBe(false);
+    expect(app._chatView.changesBody.querySelector('.chat-changes-sel-path')!.textContent).toBe('src/a.ts');
+  });
+
+  it('reads the Uncommitted tab from the Git routes, with the repository, path and kind git gave', async () => {
+    const { app, apiJson } = load();
+    await showChat(app);
+    const view = app._chatView;
+    view.changesBtn.click();
+    view.changesTabGit.click();
+    await settle();
+    expect(apiJson.mock.calls.some(([p]) => p === '/api/sessions/s1/git-status?maxRepos=12')).toBe(true);
+    const metas = [...view.changesBody.querySelectorAll('.chat-changes-meta')].map((m) => m.textContent);
+    expect(metas).toEqual(['Modified', 'Untracked']);
+    const diffCall = apiJson.mock.calls.find(([p]) => String(p).includes('/git-diff'))![0] as string;
+    const q = new URLSearchParams(diffCall.split('?')[1]);
+    expect([q.get('repo'), q.get('path'), q.get('kind')]).toEqual(['.', 'src/a.ts', 'unstaged']);
+    (view.changesBody.querySelector('.chat-changes-sel-head .chat-changes-mini') as HTMLButtonElement).click();
+    expect(app.openFilePreview).toHaveBeenCalledWith('/work/src/a.ts', 's1');
+  });
+});

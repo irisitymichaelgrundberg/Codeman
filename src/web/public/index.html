@@ -2304,6 +2304,13 @@
                     </div>
                     <label class="switch switch-sm"><input type="checkbox" id="appSettingsShowChatViewSwitch"><span class="slider"></span></label>
                   </div>
+                  <div class="set-row" data-search="chat view changed files diff diffs changes edits uncommitted git claude sessions">
+                    <div class="set-row-text">
+                      <span class="set-row-label">Show changed files in Chat view</span>
+                      <span class="set-row-desc">Under each reply, list the files Claude changed in that turn, each with its diff. A Changes button opens a panel with every edit of the session and the uncommitted changes from git. Not on phones or in Docker cases.</span>
+                    </div>
+                    <label class="switch switch-sm"><input type="checkbox" id="appSettingsChatViewChanges"><span class="slider"></span></label>
+                  </div>
                 </div>
               </div>
 
@@ -4604,6 +4611,7 @@
   <script defer src="edit-history-ui.js"></script>
   <script defer src="local-model-ui.js"></script>
   <script defer src="chat-view.js"></script>
+  <script defer src="chat-view-changes.js"></script>
   <script defer src="entrance-animations.js"></script>
   <script defer src="api-client.js"></script>
   <script defer src="subagent-windows.js"></script>

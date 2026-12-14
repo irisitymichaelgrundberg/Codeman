@@ -364,6 +364,33 @@ Claude with `--dangerously-skip-permissions` by default, so a session stops only
 Claude's own questions and plan approvals. A session started in another
 permission mode stops for every permission prompt, and the card answers those too.
 
+## Changed files and their diffs
+
+The chat view can show which files Claude changed, as Claude Code's own diff view does. The
+per-device setting `chatViewChanges` turns it on, and it is off until a device turns it on.
+`chat-view-changes.js` draws it in two places:
+
+- Under each reply of Claude's whose turn changed files, a line such as "Changed 3 files
+  +6 −6". It opens the turn's files, and each file opens its diff in the conversation.
+- A Changes button beside the Chat / Terminal switch, which opens a panel beside the
+  conversation. Its first tab, "Claude's edits", lists every file Claude and its agents
+  changed in the session, newest first, and shows each edit of the selected file. Its second
+  tab, "Uncommitted", shows the working tree against the last commit, from git.
+
+Claude's edits come from the Edit history store, through the routes the Edit history panel
+uses. The chat view asks for a read when it starts showing a session, after a tool that can
+change files ends, and when a turn ends. It reads one edit's diff when the user opens it. The
+Uncommitted tab uses the Git panel's routes and reads only while the tab is open.
+
+The browser decides which turn an edit belongs to. An edit belongs to the latest turn whose
+first message is at or before the edit's time. An edit from before the first turn on screen,
+such as one made before a `/clear`, shows only in the panel. After a `/rewind`, edits made on
+the abandoned branch are counted in the turn that was running at that time. Matching edits to
+turns by the tool call's id would fix that, once the conversation reader reports tool calls
+(Phase 2).
+
+Neither source reads a Docker session, so a Docker session shows no changed files.
+
 ## Scope
 
 The first version covers local and Docker Claude sessions in the single main view.

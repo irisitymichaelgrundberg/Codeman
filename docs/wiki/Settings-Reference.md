@@ -137,6 +137,13 @@ This setting decides only where a session with no choice of its own starts.
 at the top right of a Claude session. Turn it on to switch views with a click. Without it, each
 session keeps the view it had, and `Alt+Shift+C` still switches views.
 
+**Show changed files in Chat view** (per device, off by default, never on phones) shows which
+files Claude changed. Under each reply, a line such as "Changed 3 files +6 −6" lists that turn's
+files, and each file opens its diff. A **Changes** button at the top right opens a panel with two
+tabs. **Claude's edits** lists every file Claude and its agents changed in the session, newest
+first. **Uncommitted** shows what git reports as changed since the last commit, including changes
+made by shell commands and by you. Docker cases show no changed files.
+
 Most header chips default to off. The stock desktop header is system stats, File Viewer, Tiles, and the gear.
 **Header Stats Style** picks how the system stats and plan usage are drawn: *Compact*
 (default; two pills with a ring beside every value), *Tiles* (label over value with a bar underneath) or *As before* (the bars and the `5H · 7D` chip). Desktop only, per device.
