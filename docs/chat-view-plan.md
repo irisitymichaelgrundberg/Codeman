@@ -374,16 +374,20 @@ per-device setting `chatViewChanges` turns it on, and it is off until a device t
   +6 −6". It opens the turn's files, and each file opens its diff in the conversation.
 - A Changes button at the top right, left of the Chat / Terminal switch while that shows and in its place otherwise, which opens a panel beside the
   conversation. Its first tab, "Claude's edits", lists the files Claude and its agents
-  changed in the last 5 turns, newest first, and shows each edit of the selected file. The
-  "Show older edits" box reads the rest of the transcript and lists every edit the session's
-  edit history keeps, which is at most the newest 500 edits and 4 MiB of diff text.
+  changed with Edit or Write in the last 5 turns, newest first, and shows each edit of the
+  selected file. An "Older edits" section below that list starts closed. Opening it reads the rest
+  of the transcript and lists the older edits the session's edit history keeps. The history keeps
+  at most the newest 500 edits and 4 MiB of diff text. A file edited in both periods is in both
+  sections, each with its own edits. The tab shows how many files the last 5 turns changed,
+  whether or not "Older edits" is open.
   The file list and the selected file's diff scroll separately, and the line between them can be
   dragged. Its second
   tab, "Uncommitted", shows the working tree against the last commit, from git. Dragging the
   panel's left edge changes its width, which the browser remembers.
 
 Claude's edits come from the Edit history store, through the routes the Edit history panel
-uses. The chat view asks for a read when it starts showing a session, after a tool that can
+uses. The store records the edit tools' calls, so a file that Claude changes with a shell command
+shows only under "Uncommitted". The chat view asks for a read when it starts showing a session, after a tool that can
 change files ends, and when a turn ends. It reads an edit's diff when that edit's card first comes near the screen: in a file the user opens under a reply, or in the file the panel selects, which is the newest until the user picks another. The
 Uncommitted tab uses the Git panel's routes. Git status is read while the panel is open on either
 tab, so the Uncommitted tab can show how many files are not committed; a file's git diff is read
@@ -391,7 +395,7 @@ only while that tab is open.
 
 The browser decides which turn an edit belongs to. An edit belongs to the latest turn whose
 first message is at or before the edit's time. An edit from before the first turn on screen,
-such as one made before a `/clear`, shows only in the panel, and only once "Show older edits" is checked. After a `/rewind` the abandoned
+such as one made before a `/clear`, shows only in the panel, under "Older edits". After a `/rewind` the abandoned
 turns leave the screen, so their edits count in the last kept turn that started before them.
 Matching edits to turns by the tool call's id would fix that, once the conversation reader
 reports tool calls (Phase 2).

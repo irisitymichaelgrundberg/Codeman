@@ -24934,18 +24934,6 @@ body.chat-view-showing.touch-device #cjkInput.cjk-input-visible {
   background: rgba(var(--accent-rgb), 0.16);
 }
 
-.chat-view-changes-count {
-  padding: 0 6px;
-  border-radius: 9px;
-  background: var(--bg-hover);
-  font-size: 11px;
-  font-variant-numeric: tabular-nums;
-}
-
-.chat-view-changes-count[hidden] {
-  display: none;
-}
-
 /* Under a reply: "Changed N files", opening the files and their diffs. */
 .chat-changes {
   margin-top: 12px;
@@ -25364,12 +25352,8 @@ body.chat-view-showing.touch-device #cjkInput.cjk-input-visible {
   line-height: 1.5;
 }
 
-/* The panel's two filters, side by side while they fit. */
 .chat-changes-checks {
   display: flex;
-  flex-wrap: wrap;
-  column-gap: 20px;
-  row-gap: 6px;
   margin: 0 4px 10px;
 }
 
@@ -25379,6 +25363,31 @@ body.chat-view-showing.touch-device #cjkInput.cjk-input-visible {
   gap: 8px;
   color: var(--text-dim);
   font-size: 13px;
+}
+
+/* The headings of the Claude's edits tab: the latest turns, and the older edits they open. */
+.chat-changes-section {
+  margin: 12px 4px 4px;
+  color: var(--text-dim);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.chat-changes-section--toggle {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-inline: 0;
+  padding: 4px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  font-family: inherit;
+  cursor: pointer;
+}
+
+.chat-changes-section--toggle:hover {
+  color: var(--text);
 }
 
 .chat-changes-list {
@@ -25442,6 +25451,7 @@ body.chat-view-showing.touch-device #cjkInput.cjk-input-visible {
 .chat-changes-toggle:focus-visible,
 .chat-changes-row:focus-visible,
 .chat-changes-link:focus-visible,
+.chat-changes-section--toggle:focus-visible,
 .chat-changes-mini:focus-visible,
 .chat-changes-tab:focus-visible,
 .chat-changes-close:focus-visible,

@@ -390,7 +390,7 @@ How it reads:
   background for sessions nobody looks at. With **Show changed files in Chat view** on, the chat
   view reads the history too while Chat shows the session: when it starts showing it, after each
   tool call that can change files, and at the end of each turn. It reads the older blocks only
-  while the **Show older edits** box of its Changes panel is checked.
+  while the **Older edits** section of its Changes panel is open.
 - **The transcript is found through the session's hooks.** Each prompt tells Codeman where the
   session's transcript is. Right after a server restart, before the next prompt, Codeman looks in
   the session's `CLAUDE_CONFIG_DIR` if you set one for it in Codeman, else in the default config
