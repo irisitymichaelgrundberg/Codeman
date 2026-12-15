@@ -146,7 +146,7 @@ made by shell commands and by you, and its tab shows how many files are not comm
 and the selected file's diff scroll separately, and dragging the line between them shares the height
 differently. This browser remembers both, and a double-click on an edge or a line goes back to the
 default. It also remembers whether you left the panel open: an open panel opens again after a
-reload and in every session you open in Chat. Docker cases
+reload and in every session you open in Chat. The tab you last clicked is remembered the same way. Docker cases
 show no changed files.
 
 Most header chips default to off. The stock desktop header is system stats, File Viewer, Tiles, and the gear.

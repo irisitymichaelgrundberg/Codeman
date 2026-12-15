@@ -67,6 +67,8 @@ const CHAT_CHANGES_RESIZE_STEP = 16;
 const CHAT_CHANGES_SPLIT_KEY = 'codeman-chat-changes-split';
 /** Whether the reader left the panel open, so it opens again after a reload and in other sessions. */
 const CHAT_CHANGES_OPEN_KEY = 'codeman-chat-changes-open';
+/** The tab the reader last picked ('agent' or 'git'), so it shows again after a reload and in other sessions. */
+const CHAT_CHANGES_TAB_KEY = 'codeman-chat-changes-tab';
 const CHAT_CHANGES_SPLIT_DEFAULT = 0.4;
 const CHAT_CHANGES_LIST_MIN = 72;
 const CHAT_CHANGES_DIFF_MIN = 120;
@@ -385,6 +387,16 @@ Object.assign(CodemanApp.prototype, {
     }
   },
 
+  /** The tab the reader last picked on this device, or null if never. */
+  _chatChangesStoredTab() {
+    try {
+      const v = localStorage.getItem(CHAT_CHANGES_TAB_KEY);
+      return v === 'agent' || v === 'git' ? v : null;
+    } catch {
+      return null;
+    }
+  },
+
   /** The share of the panel body's height that the file list had on this device, or null. */
   _chatChangesStoredSplit() {
     try {
@@ -475,7 +487,7 @@ Object.assign(CodemanApp.prototype, {
         openFiles: new Set(),
         unfolded: new Set(),
         panelOpen: this._chatChangesStoredOpen() ?? s?.panelOpen ?? false,
-        tab: s?.tab || 'agent',
+        tab: this._chatChangesStoredTab() ?? s?.tab ?? 'agent',
         selAgent: null,
         showOlder: false,
         selGit: null,
@@ -726,7 +738,14 @@ Object.assign(CodemanApp.prototype, {
     tabs.addEventListener('click', (ev) => {
       const tab = ev.target.closest?.('.chat-changes-tab');
       const s = this._chatChanges;
-      if (!tab || !s || s.tab === tab.dataset.tab) return;
+      if (!tab || !s) return;
+      // Stored even when the tab already shows: "Open in the Changes panel" may have put it there.
+      try {
+        localStorage.setItem(CHAT_CHANGES_TAB_KEY, tab.dataset.tab);
+      } catch {
+        /* private window: the tab still switches for this page */
+      }
+      if (s.tab === tab.dataset.tab) return;
       s.tab = tab.dataset.tab;
       this._chatChangesRenderPanel();
       if (s.tab === 'git') this._chatChangesRefreshGit();
@@ -923,6 +942,7 @@ Object.assign(CodemanApp.prototype, {
       });
       const panelLink = this._chatChangesButton('chat-changes-link', this._chatViewT('Open in the Changes panel'));
       panelLink.addEventListener('click', () => {
+        // Not stored: the link shows this reply's files, and the reader's own choice of tab stays.
         s.tab = 'agent';
         s.selAgent = block._files[0]?.path || null;
         // A turn older than the latest ones is listed only with the older edits.

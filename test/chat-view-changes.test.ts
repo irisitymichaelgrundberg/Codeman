@@ -15,7 +15,8 @@
  *   its Uncommitted tab reads the Git panel's routes with the repository, path and kind git gave.
  * - The panel's width and the split between its file list and diff move by drag, arrow keys and
  *   Home/End, stay within their limits, are kept on this device, and reset on double-click.
- * - The panel opens as the reader last left it, after a reload and in the next session shown.
+ * - The panel opens as the reader last left it, on the tab the reader last clicked, after a reload and
+ *   in the next session shown.
  *
  * The real constants.js, chat-view.js and chat-view-changes.js run inside a JSDOM window.
  *
@@ -872,6 +873,55 @@ describe('the open or closed panel', () => {
     await showChat(app, 's5');
     expect(app._chatView.changesPanel.hidden).toBe(true);
     expect(win.localStorage.getItem('codeman-chat-changes-open')).toBe('1');
+  });
+});
+
+describe('the selected tab', () => {
+  const TAB_KEY = 'codeman-chat-changes-tab';
+  const openUncommitted = async () => {
+    const r = load();
+    r.app.sessions.set('s6', { id: 's6', mode: 'claude', status: 'idle' });
+    await showChat(r.app);
+    r.app._chatView.changesBtn.click();
+    r.app._chatView.changesTabGit.click();
+    return r;
+  };
+  const gitSelected = (app: Record<string, any>) => app._chatView.changesTabGit.getAttribute('aria-selected');
+
+  it('shows again after a reload', async () => {
+    const { win } = await openUncommitted();
+    expect(win.localStorage.getItem(TAB_KEY)).toBe('git');
+    const next = load();
+    next.win.localStorage.setItem('codeman-chat-changes-open', '1');
+    next.win.localStorage.setItem(TAB_KEY, 'git');
+    await showChat(next.app);
+    expect(gitSelected(next.app)).toBe('true');
+  });
+
+  it('shows in the next session after the shown one is closed', async () => {
+    const { app } = await openUncommitted();
+    const closed = app._chatChanges.sessionId;
+    app._chatViewForget(closed);
+    app.sessions.delete(closed);
+    await showChat(app, 's6');
+    expect(app._chatChanges.sessionId).toBe('s6');
+    expect(gitSelected(app)).toBe('true');
+  });
+
+  it('is not replaced by "Open in the Changes panel", until the reader clicks the tab it opened', async () => {
+    const { win, app } = await openUncommitted();
+    (app._chatView.thread.querySelector('.chat-changes-link') as HTMLButtonElement).click();
+    expect(gitSelected(app)).toBe('false');
+    expect(win.localStorage.getItem(TAB_KEY)).toBe('git');
+    app._chatView.changesTabAgent.click();
+    expect(win.localStorage.getItem(TAB_KEY)).toBe('agent');
+  });
+
+  it("is Claude's edits when the stored value is not a tab", async () => {
+    const { win, app } = load();
+    win.localStorage.setItem(TAB_KEY, 'nonsense');
+    await showChat(app);
+    expect(app._chatChanges.tab).toBe('agent');
   });
 });
 
