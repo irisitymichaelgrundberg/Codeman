@@ -32,6 +32,7 @@
  * @module web/approval-inbox
  */
 
+import { withoutSidePanel } from '../pane-side-panel.js';
 import { stripAnsi, CLAUDE_WORKING_LINE_PATTERN } from '../utils/index.js';
 
 // ─── Types ───────────────────────────────────────────────────────────────────
@@ -221,15 +222,19 @@ const MAX_OPTION_BODY_LINES = 12;
 // eslint-disable-next-line no-control-regex
 const CURSOR_POSITION_PATTERN = /\x1b\[(?:(\d+)(?:;(\d+))?)?[Hf]/g;
 
+/** A raw capture as styled rows separated by `\n`, without Claude Code's side panel. */
+function frameRows(raw: string): string {
+  return withoutSidePanel(raw.replace(CURSOR_POSITION_PATTERN, (_m, _row, col) => (!col || col === '1' ? '\n' : ' ')));
+}
+
 /**
  * Normalize a raw pane capture into card context: convert row repaints to
- * lines, strip ANSI, right-trim lines, drop trailing blanks, keep the last
+ * lines, drop Claude Code's side panel, strip ANSI, right-trim lines, drop trailing blanks, keep the last
  * MAX_CONTEXT_LINES lines.
  */
 export function normalizeCapturedFrame(raw: string | null | undefined): string | undefined {
   if (!raw) return undefined;
-  const rowed = raw.replace(CURSOR_POSITION_PATTERN, (_m, _row, col) => (!col || col === '1' ? '\n' : ' '));
-  const lines = stripAnsi(rowed)
+  const lines = stripAnsi(frameRows(raw))
     .split('\n')
     .map((line) => line.replace(/\s+$/, ''));
   while (lines.length > 0 && lines[lines.length - 1] === '') lines.pop();
@@ -289,7 +294,7 @@ const ASK_TAB_ROW_PREFIX_PATTERN = /^\s*Ask(?:\s+|$)/;
  */
 export function parseQuestionStep(raw: string | null | undefined): QuestionStep | undefined {
   if (!raw) return undefined;
-  const rows = raw.replace(CURSOR_POSITION_PATTERN, (_m, _row, col) => (!col || col === '1' ? '\n' : ' ')).split('\n');
+  const rows = frameRows(raw).split('\n');
   const row = [...rows].reverse().find((line) => {
     const plain = stripAnsi(line);
     return DIALOG_ARROW_TABS_PATTERN.test(plain) || DIALOG_ASK_TABS_PATTERN.test(plain);
@@ -355,7 +360,7 @@ function nextBackground(on: boolean, params: string): boolean {
 function alignStyledLines(raw: string | null | undefined, count: number): string[] | undefined {
   // eslint-disable-next-line no-control-regex
   if (!raw || !/\x1b\[[\d;]*m/.test(raw)) return undefined;
-  const rows = raw.replace(CURSOR_POSITION_PATTERN, (_m, _row, col) => (!col || col === '1' ? '\n' : ' ')).split('\n');
+  const rows = frameRows(raw).split('\n');
   while (rows.length > 0 && stripAnsi(rows[rows.length - 1]).trim() === '') rows.pop();
   if (rows.length < count) return undefined;
   return rows.slice(rows.length - count);
@@ -443,8 +448,11 @@ const DIALOG_ARROW_TABS_PATTERN = /^\s*←\s.*→\s*$/;
  */
 const DIALOG_ASK_TABS_PATTERN = /^\s*Ask {2,}\S.*\S {2,}Submit\s*$/;
 const DIALOG_ASK_HEADER_PATTERN = /^\s*Ask · \S.*$/;
-/** The footer Claude Code draws under a dialog: `Enter to select · ↑/↓ to navigate · Esc to cancel`. */
-const DIALOG_FOOTER_PATTERN = /\bEsc to cancel\b/;
+/**
+ * The footer Claude Code draws under a dialog: `Enter to select · ↑/↓ to navigate · Esc to cancel`.
+ * Claude Code 2.1.348 writes it in lower case: `↑/↓ to navigate · enter to select · esc to cancel`.
+ */
+const DIALOG_FOOTER_PATTERN = /\besc to cancel\b/i;
 
 /**
  * Whether a frame shows one of Claude Code's dialogs, not just a numbered list in Claude's own
