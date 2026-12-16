@@ -24,6 +24,7 @@
  * Pure apart from the injected capture, send and log, so the schedule, the cap and
  * every stop condition are unit-tested with fake timers (test/session-submit-verifier.test.ts).
  */
+import { withoutSidePanel } from './pane-side-panel.js';
 import { oneLineText, stripAnsi } from './utils/index.js';
 
 /**
@@ -154,9 +155,10 @@ function composerSpan(plain: string, glyph: string): { at: number; end: number }
  */
 export function composerIsEmpty(screen: string, glyph: string): boolean | undefined {
   if (!glyph) return undefined;
-  const span = composerSpan(plainFrame(screen), glyph);
+  const main = withoutSidePanel(screen);
+  const span = composerSpan(plainFrame(main), glyph);
   if (!span) return undefined;
-  const typed = plainFrame(splitSuggestion(screen).typed).split('\n');
+  const typed = plainFrame(splitSuggestion(main).typed).split('\n');
   return compact(typed[span.at].slice(glyph.length) + typed.slice(span.at + 1, span.end).join('')).length === 0;
 }
 
@@ -171,9 +173,10 @@ export const PROMPT_SUGGESTION_MAX_CHARS = 500;
  */
 export function composerSuggestion(screen: string, glyph: string): string | null {
   if (composerIsEmpty(screen, glyph) !== true) return null;
-  const span = composerSpan(plainFrame(screen), glyph);
+  const main = withoutSidePanel(screen);
+  const span = composerSpan(plainFrame(main), glyph);
   if (!span) return null;
-  const lines = plainFrame(splitSuggestion(screen).suggestion).split('\n');
+  const lines = plainFrame(splitSuggestion(main).suggestion).split('\n');
   // The glyph line's own glyph is not faint, so it is not in `lines`; continuation lines are
   // indented, and the indent collapses with the rest of the whitespace.
   const text = oneLineText(lines.slice(span.at, span.end).join(' '), PROMPT_SUGGESTION_MAX_CHARS, false);
@@ -193,9 +196,10 @@ export const COMPOSER_DRAFT_MAX_CHARS = 1000;
  */
 export function composerDraft(screen: string, glyph: string): string | null {
   if (composerIsEmpty(screen, glyph) !== false) return null;
-  const span = composerSpan(plainFrame(screen), glyph);
+  const main = withoutSidePanel(screen);
+  const span = composerSpan(plainFrame(main), glyph);
   if (!span) return null;
-  const typed = plainFrame(splitSuggestion(screen).typed).split('\n');
+  const typed = plainFrame(splitSuggestion(main).typed).split('\n');
   const lines = [typed[span.at].slice(glyph.length), ...typed.slice(span.at + 1, span.end)];
   return oneLineText(lines.join(' '), COMPOSER_DRAFT_MAX_CHARS) || null;
 }
