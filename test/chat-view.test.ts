@@ -3404,6 +3404,65 @@ describe('chat view slash commands that do more than send', () => {
     }
   });
 
+  describe('a /clear that never ran in the pane', () => {
+    const at = (time: string, role: string, text: string, extra = {}) =>
+      ({ role, text, turn: 1, timestamp: `2026-11-25T${time}Z`, ...extra }) as Msg;
+    const old = [at('08:00:00', 'user', 'old prompt'), at('08:00:05', 'assistant', 'old answer')];
+
+    async function clearAfter(before: string[], ...reads: Msg[][]) {
+      const { app } = loadModule();
+      let messages = old;
+      app._apiJson.mockImplementation((url: string) =>
+        Promise.resolve(url.endsWith('/slash-commands') ? { commands: [] } : { messages })
+      );
+      app.setChatViewMode('s1', 'chat');
+      app.onChatViewActiveSession('s1');
+      await settle();
+      for (const value of [...before, '/clear']) {
+        app._chatView.input.value = value;
+        await app._chatViewSend();
+        await settle();
+      }
+      const shown: string[] = [];
+      for (const read of reads) {
+        messages = read;
+        await app._chatViewFetch();
+        shown.push(
+          [...app._chatView.thread.querySelectorAll('.rv-message:not(.chat-view-msg-pending)')]
+            .map((el) => (el as HTMLElement).textContent)
+            .join('|')
+        );
+      }
+      return shown;
+    }
+
+    it('shows the old conversation again once it records a later prompt', async () => {
+      const later = [...old, at('08:02:00', 'user', 'a later prompt')];
+      const [waiting, after] = await clearAfter([], old, later);
+      expect(waiting).toBe('');
+      expect(after).toContain('old answer');
+      expect(after).toContain('a later prompt');
+    });
+
+    it('does not take a prompt sent before the /clear for a later one, but takes a second copy', async () => {
+      const late = [...old, at('08:01:00', 'user', 'go on'), at('08:01:05', 'assistant', 'late answer')];
+      const again = [...late, at('08:02:00', 'user', 'go on')];
+      const [first, second] = await clearAfter(['go on'], late, again);
+      expect(first).not.toContain('old answer');
+      expect(second).toContain('old answer');
+    });
+
+    it('does not take the keep-warm nudge or a late answer for a prompt', async () => {
+      const nudged = [
+        ...old,
+        at('08:01:00', 'assistant', 'late answer'),
+        at('08:02:00', 'user', 'nudge', { keepAlive: true }),
+      ];
+      const [shown] = await clearAfter([], nudged);
+      expect(shown).not.toContain('old answer');
+    });
+  });
+
   it('ends the /clear cut once the server reads the new conversation', async () => {
     const old: Msg[] = [
       { role: 'user', text: 'old prompt', turn: 1, timestamp: '2026-11-25T08:00:00Z' } as Msg,

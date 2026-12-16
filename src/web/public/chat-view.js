@@ -1898,7 +1898,12 @@ Object.assign(CodemanApp.prototype, {
     const drawn = view?.sessionId === sessionId ? view.lastMessages : [];
     const newest = Math.max(0, ...drawn.map((m) => Date.parse(m.timestamp)).filter((t) => Number.isFinite(t)));
     if (!this._chatViewClearedAfter) this._chatViewClearedAfter = new Map();
-    this._chatViewClearedAfter.set(sessionId, newest || this._chatViewClearedAfter.get(sessionId) || Date.now());
+    const earlier = this._chatViewClearedAfter.get(sessionId);
+    // Prompts sent before the `/clear` that the transcript does not hold yet. The old conversation
+    // can still record them, which says nothing about whether the `/clear` ran.
+    const unrecorded = new Set(earlier?.unrecorded);
+    for (const p of view?.pending || []) if (p.sessionId === sessionId) unrecorded.add(p);
+    this._chatViewClearedAfter.set(sessionId, { after: newest || earlier?.after || Date.now(), unrecorded });
     if (view?.sessionId === sessionId && this._chatViewShowing()) this._chatViewRender([]);
   },
 
@@ -1907,13 +1912,28 @@ Object.assign(CodemanApp.prototype, {
    * the server still reads the old conversation. Once a read holds nothing older, the server has
    * moved to the new conversation, and the cut is dropped. A `/resume` or `/continue` sent from
    * this page ends the cut too, since it opens an earlier conversation.
+   *
+   * The cut also ends when the old conversation records a prompt sent after the `/clear`: the
+   * `/clear` never ran in the pane, and the conversation goes on. A prompt this page sent before
+   * the `/clear` does not count, however late it is recorded, and neither does the keep-warm nudge.
    */
   _chatViewAfterClear(sessionId, messages) {
     const cut = this._chatViewClearedAfter?.get(sessionId);
     if (cut === undefined) return messages;
-    const kept = messages.filter((m) => Date.parse(m.timestamp) > cut);
-    if (kept.length === messages.length) this._chatViewClearedAfter.delete(sessionId);
-    return kept;
+    const kept = messages.filter((m) => Date.parse(m.timestamp) > cut.after);
+    const helpers = window.CodemanChatView;
+    const unrecorded = [...cut.unrecorded];
+    const laterPrompt = helpers.visibleMessages(kept).some((m) => {
+      if (m.role !== 'user') return false;
+      const sentBefore = unrecorded.findIndex((p) => helpers.promptCount([m], p.text) === 1);
+      if (sentBefore === -1) return true;
+      // Each prompt sent before the `/clear` accounts for one recorded copy.
+      unrecorded.splice(sentBefore, 1);
+      return false;
+    });
+    if (kept.length < messages.length && !laterPrompt) return kept;
+    this._chatViewClearedAfter.delete(sessionId);
+    return messages;
   },
 
   /**
