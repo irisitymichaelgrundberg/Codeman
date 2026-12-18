@@ -932,6 +932,50 @@ describe('parseDialog: what a question card needs', () => {
     ]);
   });
 
+  it('keeps a long question whole, from the dialog top down to option 1', () => {
+    // Measured on Claude Code 2.1.348: an AskUserQuestion of about 1,000 characters, drawn on
+    // 11 rows behind a `│` bar. Every row before the last one is a wrap of the question.
+    const rows = [
+      'Today, every switch to another revision of a document puts the reader back at the top of the page.',
+      "I'd add this rule to the review page's rules in docs/design.md, after the rule that",
+      "'A new revision never replaces the text under a reader':",
+      '',
+      '"A switch to another revision of the document in view keeps the reader\'s place. The page finds',
+      'the block at the top of the view in the other revision, and shows it at the same height. When the',
+      'other revision changed or removed that block, the page shows the text that took its place. The',
+      "switch can come from the revision picker, the banner's Open revision button, or the diff switch",
+      'turned off. A switch that opens a diff still goes to the diff\'s first change."',
+      '',
+      "Example: you read a table in section 4 of revision 1 and click 'Open revision 2'. Do you approve this rule?",
+    ];
+    const frame = [
+      '● I am asking for your approval of a new rule in docs/design.md before I change that.',
+      '',
+      '────────────────────────────────────────',
+      '  Ask · Design rule',
+      '',
+      ...rows.map((row) => (row ? `  │ ${row}` : '  │')),
+      '  ❯ 1. Approve',
+      '       Add the rule to docs/design.md.',
+      '    2. Stop',
+      '       Change nothing for now.',
+      '',
+      '  ↑/↓ to navigate · enter to select · esc to cancel',
+    ].join('\n');
+    const question = parseDialog(frame)!.question!;
+    expect(question).toBe(rows.filter(Boolean).join('\n'));
+    expect(question.length).toBeGreaterThan(600);
+  });
+
+  it('keeps only the last rows of a question whose dialog top is out of the window', () => {
+    // No rule or tab row above option 1: the top rows may be Claude's answer, not the question.
+    const above = Array.from({ length: 12 }, (_, i) => `row ${i + 1}`);
+    const frame = [...above, '❯ 1. Yes', '  2. No', '', 'Esc to cancel'].join('\n');
+    expect(parseDialog(frame)!.question).toBe(['…', ...above.slice(-8)].join('\n'));
+    const short = [...above.slice(-3), '❯ 1. Yes', '  2. No'].join('\n');
+    expect(parseDialog(short)!.question).toBe(above.slice(-3).join('\n'));
+  });
+
   it('compares questions without their line wrapping', () => {
     expect(
       sameQuestion(

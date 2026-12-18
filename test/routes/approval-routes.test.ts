@@ -945,6 +945,18 @@ describe('approval routes: AskUserQuestion steps', () => {
     expect(session.writeBuffer).toEqual(['1']);
   });
 
+  it('accepts the whole of a question longer than 4,000 characters', async () => {
+    // 40 rows of 120 characters: the context window keeps them all, and the card shows them all.
+    const rows = Array.from({ length: 40 }, (_, i) => `${String(i + 1).padStart(3, '0')} ${'x'.repeat(116)}`);
+    session.terminalBuffer = QUESTION_ONE.replace('Which color?', rows.join('\n'));
+    await postHook(harness, 'permission_prompt', {});
+    const [item] = await listApprovals(harness);
+    expect(item.question).toBe(rows.join('\n'));
+    const res = await answer(item.id, { action: 'option', option: 1, seen: item.question });
+    expect(res.statusCode).toBe(200);
+    expect(session.writeBuffer).toEqual(['1']);
+  });
+
   it('opens an item again when an untabbed question stays on screen after its answer', async () => {
     const single = QUESTION_ONE.replace('←  ☐ Color  ☐ Sizes  ✔ Submit  →', ' ☐ Color');
     session.terminalBuffer = single;

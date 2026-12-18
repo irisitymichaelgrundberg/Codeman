@@ -25,6 +25,7 @@ import { MIN_MATCH_LENGTH, MAX_MATCH_LENGTH } from '../config/agent-wait.js';
 import { MAX_WAKE_MACS } from '../config/remote-wake-limits.js';
 import { MAX_INPUT_LENGTH } from '../config/terminal-limits.js';
 import { MAX_MESSAGE_BYTES } from './agent-inbox.js';
+import { MAX_CONTEXT_CHARS } from './approval-inbox.js';
 import { enabledCliIds, enabledClis } from '../config/cli-registry/registry.js';
 import type { SessionMode } from '../types.js';
 import { isAdvisorModel } from '../types/session.js';
@@ -1409,7 +1410,7 @@ export const ApprovalAnswerSchema = z
     text: z.string().min(1).max(4000).optional(),
     // The question text the client showed. When the pane shows another question now, the answer
     // is refused, so a click on a card that went stale never answers the next question.
-    seen: z.string().max(4000).optional(),
+    seen: z.string().max(MAX_CONTEXT_CHARS).optional(),
   })
   .strict();
 

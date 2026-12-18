@@ -204,7 +204,9 @@ const FOLLOW_UP_DELAY_MS = 700;
 /** Context kept per item: enough for a dialog plus a few lines above it. */
 // A dialog with long options in a narrow pane wraps onto many rows, and the top of the window
 // holds its question and option 1, so the window must fit a whole dialog.
-const MAX_CONTEXT_CHARS = 8000;
+// The answer route's `seen` limit is this cap too (ApprovalAnswerSchema), because the question a
+// client sends back is never longer than the context it was read from.
+export const MAX_CONTEXT_CHARS = 8000;
 const MAX_CONTEXT_LINES = 60;
 const MAX_OPTION_LABEL_CHARS = 300;
 /** Rows under one option (wrapped label plus description) that still belong to it. */
@@ -498,8 +500,11 @@ const FREE_TEXT_OPTION_PATTERN = /^Type something(?: else)?\.?$/i;
  */
 const FREE_TEXT_FOOTER_PATTERN = /\bctrl\+g to edit\b/;
 const MAX_DESCRIPTION_CHARS = 600;
-const MAX_QUESTION_CHARS = 600;
-const MAX_QUESTION_LINES = 8;
+/**
+ * Rows kept of a question whose dialog top (its rule, tab row or `Ask` header) is not in the
+ * context window. The rows above option 1 can then include Claude's answer above the dialog.
+ */
+const MAX_UNBOUNDED_QUESTION_LINES = 8;
 
 /**
  * {@link parseDialogOptions}, plus what a card needs to stand in for the dialog: each option's
@@ -509,7 +514,10 @@ const MAX_QUESTION_LINES = 8;
  * - A description is an option's following lines indented at least as far as its label, up to
  *   the next option, a rule, or a line indented less (the footer). The bare `Submit` row of a
  *   multi-select question is not one.
- * - The question is the text between the nearest rule or tab row above option 1 and option 1.
+ * - The question is the text between the nearest rule or tab row above option 1 and option 1,
+ *   kept whole: a reader approves what the card shows, such as a long command. Only the context
+ *   window bounds it. With no rule or tab row in the window, the question keeps its last
+ *   MAX_UNBOUNDED_QUESTION_LINES rows, after a `…` row when it drops any.
  */
 export function parseDialog(context: string | undefined, raw?: string | null): ParsedDialog | undefined {
   const scan = scanDialogOptions(context);
@@ -547,33 +555,37 @@ export function parseDialog(context: string | undefined, raw?: string | null): P
     if (at >= 0) options[at].input = true;
   }
   let tabbed = false;
-  const above: string[] = [];
+  let above: string[] = [];
   let top = -1;
+  let bounded = false;
   for (let at = found[0].line - 1; at >= 0; at--) {
     const line = lines[at];
     if (DIALOG_RULE_PATTERN.test(line)) {
       top = at;
+      bounded = true;
       break;
     }
     if (DIALOG_TABS_PATTERN.test(line) || DIALOG_ASK_TABS_PATTERN.test(line) || DIALOG_ASK_HEADER_PATTERN.test(line)) {
       tabbed = DIALOG_ARROW_TABS_PATTERN.test(line) || DIALOG_ASK_TABS_PATTERN.test(line);
       // The dialog's rule sits on the row above its tabs.
       top = at > 0 && DIALOG_RULE_PATTERN.test(lines[at - 1]) ? at - 1 : -1;
+      bounded = true;
       break;
     }
     above.unshift(line);
   }
   const preface = top > 0 ? readPreface(lines, top) : undefined;
-  while (above.length && !above[0].trim()) above.shift();
   while (above.length && !above[above.length - 1].trim()) above.pop();
+  const cut = !bounded && above.length > MAX_UNBOUNDED_QUESTION_LINES;
+  if (cut) above = above.slice(-MAX_UNBOUNDED_QUESTION_LINES);
+  while (above.length && !above[0].trim()) above.shift();
   // Claude Code draws a `│` bar in front of each line of some questions (seen on a long one
   // on 2.1.337). The bar is chrome, not text.
-  const question = above
-    .slice(-MAX_QUESTION_LINES)
+  const text = above
     .map((line) => line.trim().replace(QUESTION_GUTTER_PATTERN, ''))
     .join('\n')
-    .replace(/\n{2,}/g, '\n')
-    .slice(0, MAX_QUESTION_CHARS);
+    .replace(/\n{2,}/g, '\n');
+  const question = text && cut ? `…\n${text}` : text;
   return { options, ...(question ? { question } : {}), tabbed, ...(preface ? { preface } : {}) };
 }
 
