@@ -946,9 +946,13 @@ describe('approval routes: AskUserQuestion steps', () => {
   });
 
   it('accepts the whole of a question longer than 4,000 characters', async () => {
-    // 40 rows of 120 characters: the context window keeps them all, and the card shows them all.
+    // 40 rows of 120 characters in a 200-column pane: the context window keeps them all, and the
+    // card shows them all, each on its own line since none reaches the pane's edge.
     const rows = Array.from({ length: 40 }, (_, i) => `${String(i + 1).padStart(3, '0')} ${'x'.repeat(116)}`);
-    session.terminalBuffer = QUESTION_ONE.replace('Which color?', rows.join('\n'));
+    session.terminalBuffer = QUESTION_ONE.replaceAll('─'.repeat(40), '─'.repeat(200)).replace(
+      'Which color?',
+      rows.join('\n')
+    );
     await postHook(harness, 'permission_prompt', {});
     const [item] = await listApprovals(harness);
     expect(item.question).toBe(rows.join('\n'));

@@ -33,6 +33,7 @@
  */
 
 import { withoutSidePanel } from '../pane-side-panel.js';
+import { visibleWidth } from '../tui/tui-ansi.js';
 import { stripAnsi, CLAUDE_WORKING_LINE_PATTERN } from '../utils/index.js';
 
 // ─── Types ───────────────────────────────────────────────────────────────────
@@ -483,10 +484,11 @@ export function freeTextFieldOpen(raw: string | null | undefined, n: number): bo
 
 /**
  * Whether two reads of a dialog's question are the same question. A pane of another width wraps
- * the question at other places, so line breaks and runs of spaces do not count.
+ * the question at other places, and {@link joinWrappedRows} may join a row with a space at one
+ * width and without one at another, so whitespace does not count at all.
  */
 export function sameQuestion(a: string | undefined, b: string | undefined): boolean {
-  const flat = (text: string | undefined) => (text ?? '').replace(/\s+/g, ' ').trim();
+  const flat = (text: string | undefined) => (text ?? '').replace(/\s+/g, '');
   return flat(a) === flat(b);
 }
 const QUESTION_GUTTER_PATTERN = /^│\s?/;
@@ -517,7 +519,8 @@ const MAX_UNBOUNDED_QUESTION_LINES = 8;
  * - The question is the text between the nearest rule or tab row above option 1 and option 1,
  *   kept whole: a reader approves what the card shows, such as a long command. Only the context
  *   window bounds it. With no rule or tab row in the window, the question keeps its last
- *   MAX_UNBOUNDED_QUESTION_LINES rows, after a `…` row when it drops any.
+ *   MAX_UNBOUNDED_QUESTION_LINES rows, after a `…` row when it drops any. Rows that Claude Code
+ *   wrapped are joined back into one line ({@link joinWrappedRows}).
  */
 export function parseDialog(context: string | undefined, raw?: string | null): ParsedDialog | undefined {
   const scan = scanDialogOptions(context);
@@ -558,6 +561,8 @@ export function parseDialog(context: string | undefined, raw?: string | null): P
   let above: string[] = [];
   let top = -1;
   let bounded = false;
+  // An AskUserQuestion: its tab row or `Ask` header bounds the question.
+  let asks = false;
   for (let at = found[0].line - 1; at >= 0; at--) {
     const line = lines[at];
     if (DIALOG_RULE_PATTERN.test(line)) {
@@ -570,6 +575,7 @@ export function parseDialog(context: string | undefined, raw?: string | null): P
       // The dialog's rule sits on the row above its tabs.
       top = at > 0 && DIALOG_RULE_PATTERN.test(lines[at - 1]) ? at - 1 : -1;
       bounded = true;
+      asks = true;
       break;
     }
     above.unshift(line);
@@ -581,12 +587,68 @@ export function parseDialog(context: string | undefined, raw?: string | null): P
   while (above.length && !above[0].trim()) above.shift();
   // Claude Code draws a `│` bar in front of each line of some questions (seen on a long one
   // on 2.1.337). The bar is chrome, not text.
-  const text = above
-    .map((line) => line.trim().replace(QUESTION_GUTTER_PATTERN, ''))
-    .join('\n')
-    .replace(/\n{2,}/g, '\n');
+  // Only an AskUserQuestion's prose is reflowed. A permission prompt's rows are a command and its
+  // description, where a real line break and a wrap look the same, and the card must show what
+  // the user approves exactly as the pane does.
+  const text = joinWrappedRows(above, asks ? paneWidthOf(lines) : undefined);
   const question = text && cut ? `…\n${text}` : text;
   return { options, ...(question ? { question } : {}), tabbed, ...(preface ? { preface } : {}) };
+}
+
+/** A row of Claude Code's `─` rule, which spans the pane. */
+const PANE_RULE_PATTERN = /^\s*─{3,}/;
+/**
+ * How far left of the pane's last column the widest question row may end and still count as
+ * reaching the wrap edge. Measured on 2.1.348: in a 213-column pane, wrapped rows end at
+ * columns 208 to 210.
+ */
+const WRAP_EDGE_SLACK = 6;
+
+/** The pane's width, read off the widest `─` rule in the frame. Undefined without one. */
+function paneWidthOf(lines: string[]): number | undefined {
+  let width = 0;
+  for (const line of lines) if (PANE_RULE_PATTERN.test(line)) width = Math.max(width, visibleWidth(line.trimEnd()));
+  return width || undefined;
+}
+
+/**
+ * A question's rows as text, with the rows Claude Code wrapped joined back into one line. A row
+ * was wrapped when the next row's first word would not have fit after it, and both rows start in
+ * the same column. The wrap edge is where the widest row ends, so joining applies only when that
+ * row reaches the pane's last columns; a question of short rows keeps every line break. Without
+ * a pane width, every row stays a line of its own. Positions are terminal columns, so a CJK
+ * character counts twice.
+ *
+ * A row that is one word reaching the edge is a word broken in two, so its rows join without a
+ * space. A long word broken after other words on its first row gets a space at the break.
+ */
+function joinWrappedRows(rows: string[], paneWidth: number | undefined): string {
+  const cells = rows.map((line) => {
+    const body = line.trimEnd();
+    const afterIndent = body.trimStart();
+    const afterGutter = afterIndent.replace(QUESTION_GUTTER_PATTERN, '');
+    const text = afterGutter.trimStart();
+    const end = visibleWidth(body);
+    return { text, start: end - visibleWidth(text), end };
+  });
+  const edge = Math.max(0, ...cells.filter((cell) => cell.text).map((cell) => cell.end));
+  const wraps = paneWidth !== undefined && edge >= paneWidth - WRAP_EDGE_SLACK;
+  let out = '';
+  cells.forEach((cell, i) => {
+    const prev = cells[i - 1];
+    const firstWord = cell.text.split(/\s/, 1)[0];
+    const wrapped =
+      wraps &&
+      !!prev?.text &&
+      !!cell.text &&
+      cell.start === prev.start &&
+      prev.end + 1 + visibleWidth(firstWord) > edge;
+    if (i === 0) out = cell.text;
+    else if (!wrapped) out += `\n${cell.text}`;
+    else if (prev.end === edge && !/\s/.test(prev.text)) out += cell.text;
+    else out += ` ${cell.text}`;
+  });
+  return out.replace(/\n{2,}/g, '\n');
 }
 
 function indentOf(line: string): number {

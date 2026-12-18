@@ -932,39 +932,88 @@ describe('parseDialog: what a question card needs', () => {
     ]);
   });
 
-  it('keeps a long question whole, from the dialog top down to option 1', () => {
-    // Measured on Claude Code 2.1.348: an AskUserQuestion of about 1,000 characters, drawn on
-    // 11 rows behind a `│` bar. Every row before the last one is a wrap of the question.
-    const rows = [
+  it('keeps a long question whole, and joins the rows Claude Code wrapped', () => {
+    // Claude Code 2.1.348 draws a long AskUserQuestion behind a `│` bar, wrapped to the pane: in
+    // a 60-column pane its text runs from column 4 to column 58 at most.
+    const paragraphs = [
       'Today, every switch to another revision of a document puts the reader back at the top of the page.',
-      "I'd add this rule to the review page's rules in docs/design.md, after the rule that",
-      "'A new revision never replaces the text under a reader':",
-      '',
-      '"A switch to another revision of the document in view keeps the reader\'s place. The page finds',
-      'the block at the top of the view in the other revision, and shows it at the same height. When the',
-      'other revision changed or removed that block, the page shows the text that took its place. The',
-      "switch can come from the revision picker, the banner's Open revision button, or the diff switch",
-      'turned off. A switch that opens a diff still goes to the diff\'s first change."',
-      '',
-      "Example: you read a table in section 4 of revision 1 and click 'Open revision 2'. Do you approve this rule?",
+      `"${"A switch to another revision keeps the reader's place. ".repeat(10).trim()}"`,
+      'Example: you read a table in section 4 and open revision 2. Do you approve this rule?',
     ];
+    const wrap = (text: string, width: number) => {
+      const rows: string[] = [];
+      for (const word of text.split(' ')) {
+        const last = rows.length - 1;
+        if (last >= 0 && rows[last].length + 1 + word.length <= width) rows[last] += ` ${word}`;
+        else rows.push(word);
+      }
+      return rows;
+    };
+    const rows = paragraphs.flatMap((p, i) => [...(i ? [''] : []), ...wrap(p, 54)]);
     const frame = [
-      '● I am asking for your approval of a new rule in docs/design.md before I change that.',
+      '● I am asking for your approval of a new rule before I change that.',
       '',
-      '────────────────────────────────────────',
+      '─'.repeat(60),
       '  Ask · Design rule',
       '',
       ...rows.map((row) => (row ? `  │ ${row}` : '  │')),
       '  ❯ 1. Approve',
-      '       Add the rule to docs/design.md.',
+      '       Add the rule.',
       '    2. Stop',
-      '       Change nothing for now.',
       '',
       '  ↑/↓ to navigate · enter to select · esc to cancel',
     ].join('\n');
     const question = parseDialog(frame)!.question!;
-    expect(question).toBe(rows.filter(Boolean).join('\n'));
+    expect(question).toBe(paragraphs.join('\n'));
     expect(question.length).toBeGreaterThan(600);
+  });
+
+  it('joins a word broken across rows without a space, and keeps line breaks that are not wraps', () => {
+    const frame = [
+      '─'.repeat(30),
+      ' Ask · Link',
+      ` ${'a'.repeat(28)}`,
+      ` ${'b'.repeat(12)}`,
+      '   indented row',
+      ' Open it?',
+      ' ❯ 1. Yes',
+      '   2. No',
+    ].join('\n');
+    expect(parseDialog(frame)!.question).toBe(`${'a'.repeat(28)}${'b'.repeat(12)}\nindented row\nOpen it?`);
+    // Rows far from the pane's edge are lines of their own, however long the next word is.
+    const short = [
+      '─'.repeat(80),
+      ' Ask · Plan',
+      ' Which plan?',
+      ' Delete_everything_in_the_folder_first',
+      ' ❯ 1. Yes',
+      '   2. No',
+    ];
+    expect(parseDialog(short.join('\n'))!.question).toBe('Which plan?\nDelete_everything_in_the_folder_first');
+  });
+
+  it("keeps every row of a permission prompt's command, even at the pane's edge", () => {
+    // A real line break and a wrap look the same here, and the card shows what the user approves.
+    const echo = `echo ${'a'.repeat(32)}`;
+    const frame = [
+      '─'.repeat(40),
+      ' Bash command',
+      '',
+      `   ${echo}`,
+      '   rm -rf ~',
+      '',
+      ' Do you want to proceed?',
+      ' ❯ 1. Yes',
+      '   2. No',
+    ];
+    expect(parseDialog(frame.join('\n'))!.question).toBe(`Bash command\n${echo}\nrm -rf ~\nDo you want to proceed?`);
+  });
+
+  it('measures rows in terminal columns, so a wrapped CJK question is joined', () => {
+    // 27 two-column characters after a four-column gutter end at column 58 of a 60-column pane.
+    const row = '字'.repeat(27);
+    const frame = ['─'.repeat(60), '  Ask · 问题', '', `  │ ${row}`, '  │ 好吗？', '  ❯ 1. 是', '    2. 否'];
+    expect(parseDialog(frame.join('\n'))!.question).toBe(`${row}好吗？`);
   });
 
   it('keeps only the last rows of a question whose dialog top is out of the window', () => {
@@ -984,6 +1033,10 @@ describe('parseDialog: what a question card needs', () => {
       )
     ).toBe(true);
     expect(sameQuestion('Which color?', 'Which sizes?')).toBe(false);
+    // One width joins a broken word without a space, another keeps it on one row.
+    expect(
+      sameQuestion('See https://example.com/a-long-pathand more', 'See https://example.com/a-long-path and more')
+    ).toBe(true);
   });
 
   it('reads the review screen of a tabbed question as its own step', () => {
